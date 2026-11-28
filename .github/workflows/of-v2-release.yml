@@ -1,0 +1,111 @@
+# Build and publish prebuilt Organic Framework v2 release tarballs (of-rs, of-hook, of-server + pure-Lua packages)
+# for Linux (x86_64, aarch64) and macOS (aarch64) with SHA256SUMS.
+name: of-v2 release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (e.g. v2.0.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-x86_64
+            os: ubuntu-latest
+          - target: linux-aarch64
+            os: ubuntu-24.04-arm
+          - target: darwin-aarch64
+            os: macos-14
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Rust Purity Audit
+        run: |
+          if grep -rnE --exclude-dir=target "of-access|of-guard|of-asks|of-adapters|of-standard|kubectl|grafana|github|claude|codex|herdr" of-host-rs/crates/; then
+            echo "ERROR: Rust Purity Audit failed" >&2
+            exit 1
+          fi
+
+      - name: Install Rust stable toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+
+      - name: Test and build release binaries
+        working-directory: of-host-rs
+        run: |
+          cargo test --workspace
+          cargo build --release --workspace
+
+      - name: Package release tarball and SHA-256
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          STAGE="of-v2-${TAG}-${TARGET}"
+          mkdir -p "dist/${STAGE}/bin" "dist/${STAGE}/docs"
+          cp of-host-rs/target/release/of-rs \
+             of-host-rs/target/release/of-hook \
+             of-host-rs/target/release/of-server \
+             "dist/${STAGE}/bin/"
+          cp -R packages "dist/${STAGE}/packages"
+          cp docs/migrate-v1-to-v2.md docs/doors.md "dist/${STAGE}/docs/"
+          tar -C dist -czf "dist/${STAGE}.tar.gz" "${STAGE}"
+          if command -v sha256sum >/dev/null 2>&1; then
+            (cd dist && sha256sum "${STAGE}.tar.gz" > "${STAGE}.sha256")
+          else
+            (cd dist && shasum -a 256 "${STAGE}.tar.gz" > "${STAGE}.sha256")
+          fi
+          rm -rf "dist/${STAGE}"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist/*
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Assemble SHA256SUMS and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cd artifacts
+          cat *.sha256 | sort > SHA256SUMS
+          rm -f *.sha256
+          if gh release view "$TAG" -R "$REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" -R "$REPO" --clobber *.tar.gz SHA256SUMS
+          else
+            gh release create "$TAG" -R "$REPO" \
+              --title "Organic Framework ${TAG}" \
+              --generate-notes \
+              *.tar.gz SHA256SUMS
+          fi

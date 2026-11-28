@@ -1,0 +1,115 @@
+# Organic Framework v2 CI: Rust Purity Audit, workspace tests, release build, and clean stranger smoke test.
+# Actions are pinned by commit; the tag is in the comment.
+name: of-v2 ci
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - of-host-rs/**
+      - packages/**
+      - scripts/install-v2.sh
+      - docs/migrate-v1-to-v2.md
+      - docs/doors.md
+      - .github/workflows/of-v2-ci.yml
+  push:
+    branches: [main]
+    paths:
+      - of-host-rs/**
+      - packages/**
+      - scripts/install-v2.sh
+      - .github/workflows/of-v2-ci.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: of-v2-ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  rust-and-stranger:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Rust Purity Audit (zero org, package, tool, or harness names in Rust crates)
+        run: |
+          if grep -rnE --exclude-dir=target "of-access|of-guard|of-asks|of-adapters|of-standard|kubectl|grafana|github|claude|codex|herdr" of-host-rs/crates/; then
+            echo "ERROR: Rust Purity Audit failed — domain/harness/tool names must live in pure-Lua packages, not Rust." >&2
+            exit 1
+          fi
+          echo "Rust Purity Audit: 0 matches (PASS)"
+
+      - name: Install Rust stable toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          rustc --version
+          cargo --version
+
+      - name: Run Rust workspace tests
+        working-directory: of-host-rs
+        run: cargo test --workspace
+
+      - name: Build release binaries
+        working-directory: of-host-rs
+        run: cargo build --release --workspace
+
+      - name: Verify installer script syntax
+        run: sh -n scripts/install-v2.sh
+
+      - name: Clean stranger end-to-end smoke test (init -> bench check -> services install -> lifecycle -> Studio webapp)
+        env:
+          OF_AUTOMATION: "1"
+          SSH_AUTH_SOCK: ""
+        run: |
+          set -euo pipefail
+          BIN="$PWD/of-host-rs/target/release/of-rs"
+          PKGS="$PWD/packages"
+          TMPHOME=$(mktemp -d)
+          trap 'kill "${SUP_PID:-}" 2>/dev/null || true; rm -rf "$TMPHOME"' EXIT
+          export HOME="$TMPHOME"
+          export XDG_CONFIG_HOME="$TMPHOME/.config"
+          export XDG_STATE_HOME="$TMPHOME/.local/state"
+          mkdir -p "$HOME/.local/bin" "$HOME/.config/of" "$HOME/.local/state/of"
+          ln -sfn "$BIN" "$HOME/.local/bin/of-rs"
+
+          ORG="$TMPHOME/acme-org"
+          "$BIN" init --project "$ORG" --org acme --packages-dir "$PKGS" --apply
+          test "$("$BIN" bench check --project "$ORG")" = "ok"
+
+          "$BIN" services install \
+            --project "$ORG" \
+            --org acme \
+            --views-dir "$PKGS/of-views" \
+            --include-coord \
+            --use-lua-asks \
+            --apply
+          test -f "$HOME/.config/of/listen.yaml"
+          test -f "$HOME/.config/systemd/user/of-supervisor.service"
+          test -f "$HOME/.local/bin/of"
+
+          # Verify native lifecycle dry-run (pure-Lua of-adapters + generic Rust executor)
+          "$BIN" spawn --project "$ORG" --position acme_org --runtime codex --cwd "$ORG" --dry-run
+          "$BIN" resume-command --project "$ORG" --position acme_org --runtime codex --session ses-ci-1 --cwd "$ORG"
+
+          # Start isolated supervisor and verify Studio Bench webapp auth + SHA-256 serving
+          PORT=17429
+          "$BIN" up --project "$ORG" --org acme --bind "127.0.0.1:$PORT" --socket "$HOME/.local/state/of/doors/hook.sock" >"$TMPHOME/sup.log" 2>&1 &
+          SUP_PID=$!
+          for _ in $(seq 1 40); do
+            if curl -sf "http://127.0.0.1:$PORT/health" >/dev/null 2>&1; then break; fi
+            sleep 0.25
+          done
+          curl -sf "http://127.0.0.1:$PORT/health" | grep -q '"ok":true'
+          UNAUTH=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/ui")
+          test "$UNAUTH" = "401"
+          TOK=$(cat "$HOME/.local/state/of/tokens/acme.token")
+          AUTH_BODY=$(curl -sf "http://127.0.0.1:$PORT/ui?token=$TOK")
+          echo "$AUTH_BODY" | grep -q "Organic Framework"
+          echo "CLEAN STRANGER CI SMOKE: 100% PASS"
