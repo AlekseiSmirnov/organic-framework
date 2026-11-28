@@ -108,6 +108,12 @@ function M.door_plan(ctx)
           if not extra["Accept"] then extra["Accept"] = "application/vnd.github+json" end
           if not extra["X-GitHub-Api-Version"] then extra["X-GitHub-Api-Version"] = "2022-11-28" end
         end
+        local allowed_ids = {}
+        for _, pos in ipairs(d.positions or d.identities or {}) do
+          if has_grant(grants, pos, d.require_grant) then
+            allowed_ids[#allowed_ids + 1] = pos
+          end
+        end
         token_doors[#token_doors + 1] = {
           name = name,
           kind = "jwt_exchange_rs256",
@@ -120,6 +126,8 @@ function M.door_plan(ctx)
           credential_host = d.credential_host or "github.com",
           credential_username = d.credential_username or "x-access-token",
           extra_headers = extra,
+          emit_tokens_dir = d.emit_tokens_dir or (state_dir .. "/doors/" .. name),
+          identities = (#allowed_ids > 0) and allowed_ids or nil,
         }
       elseif d.kind == "ssh_door" or d.kind == "exec_door" then
         local profiles = {}

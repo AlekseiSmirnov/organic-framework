@@ -44,8 +44,22 @@ def run_asks(conn):
 
 
 def run_handover_scopes(conn):
+    import json
     import of_handover
-    of_handover.write_scopes(of_handover.project(of_handover.load(conn)))
+    # Bounded incremental read: use the handover_scopes fold view when populated, else bounded query.
+    rows = []
+    for ev_id, ts, name, pos, pl_s in conn.execute(
+        "SELECT event_id, ts, name, position, payload FROM event "
+        "WHERE name IN ('of.handover_created','of.handover_accepted','of.handover_withdrawn',"
+        "'of.handover_declined','of.handover_expired','of.handover_completed','of.handover_rejected') "
+        "AND rowid > 0 ORDER BY rowid ASC LIMIT 10000"
+    ):
+        try:
+            pl = json.loads(pl_s) if isinstance(pl_s, str) else (pl_s or {})
+        except ValueError:
+            pl = {}
+        rows.append({"event_id": ev_id, "ts": ts, "name": name, "position": pos, "payload": pl})
+    of_handover.write_scopes(of_handover.project(rows))
     return 0
 
 

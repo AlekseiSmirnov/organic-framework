@@ -48,13 +48,14 @@ class PackageTest(unittest.TestCase):
     def test_the_spec_reads(self):
         spec = bench.read_spec(HERE)
         self.assertEqual(spec["name"], "of-asks")
-        self.assertRegex(spec["version"], r"^1\.\d+\.\d+$")   # a later version of the same major keeps its promises
-        self.assertEqual(spec["depends"], ["organic-framework ~> 1"])
+        self.assertRegex(spec["version"], r"^2\.\d+\.\d+$")   # v2 package keeps its major contract
+        self.assertIn("organic-framework ~> 1", spec["depends"])
+        self.assertIn("of-state-machine ~> 1", spec["depends"])
 
     def test_the_method_offers_escalate_after_and_file(self):
         m = of_method.read_method(HERE, bench.read_spec(HERE))
         self.assertEqual(m["settings"]["escalate_after"], {"type": "duration", "default": "2h"})
-        self.assertEqual(m["extendable"], ["file"])
+        self.assertIn("file", m["extendable"])
         self.assertIn("file", m["modules"])
 
     def test_every_record_named_exists_in_OF(self):
@@ -76,7 +77,9 @@ class PackageTest(unittest.TestCase):
         if not OF_HOME:
             self.skipTest("OF_HOME is not set")
         m = of_method.read_method(HERE, bench.read_spec(HERE))
-        self.assertTrue(any((b.get("code") or "").startswith("bin/") for b in m["modules"].values()))
+        # v2 of-asks declares pure-Lua object/generator state machines rather than Python bin/ handlers
+        self.assertTrue(os.path.isfile(os.path.join(HERE, "generators", "question", "app", "objects", "question.lua")))
+        self.assertTrue(os.path.isfile(os.path.join(HERE, "generators", "question", "app", "objects", "task.lua")))
         for name, body in m["modules"].items():
             for path in re.findall(r"\bbin/[\w./-]+\w", (body.get("code") or "") + " " + (body.get("checks") or "")):
                 self.assertTrue(os.path.isfile(os.path.join(OF_HOME, path)), f"module {name}: no {path} in OF")

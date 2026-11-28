@@ -1393,9 +1393,11 @@ def pull_coord(client, url, org, conn, cursor, me, wait=0):
         rec = e.get("record")
         if not (isinstance(rec, dict) and rec.get("of.event.id")):
             continue
-        # Ingest events from other machines AND any event from this machine that is not yet in
-        # local of.db (e.g. events shipped directly to of-server from a read-only-home sandbox).
+        # Ingest events from other machines AND sandbox-shipped events from this machine
+        # that bypassed a read-only local of.db (EROFS) and are not yet stored locally.
         if e.get("host_id") == me:
+            if not rec.get("of.sandbox_shipped"):
+                continue
             if conn.execute("SELECT 1 FROM event WHERE event_id = ?", (rec["of.event.id"],)).fetchone():
                 continue
         of_store.add_event(conn, rec, raw_ref=f"{of_coord.RAW_REF}{org}:{e.get('seq')}")

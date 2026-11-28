@@ -1061,8 +1061,47 @@ fn send_door_request(socket: Option<PathBuf>, req_val: &Value) -> Result<Value> 
     }
 }
 
+fn resolve_door_token_for(name: &str) -> Result<String> {
+    let doors_dir = default_doors_socket()
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("/tmp"))
+        .to_path_buf();
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(tf) = std::env::var("OF_DOOR_TOKEN_FILE") {
+        if !tf.trim().is_empty() {
+            candidates.push(PathBuf::from(tf));
+        }
+    }
+    if let Ok(pos) = std::env::var("OF_POSITION") {
+        if !pos.trim().is_empty() {
+            candidates.push(doors_dir.join(name).join(format!("{pos}.token")));
+        }
+    }
+    candidates.push(doors_dir.join(name).join("default.token"));
+    for p in &candidates {
+        if let Ok(raw) = std::fs::read_to_string(p) {
+            let t = raw.trim().to_string();
+            if !t.is_empty() {
+                return Ok(t);
+            }
+        }
+    }
+    Err(anyhow!(
+        "no scoped door token found for door {name:?} (checked {})",
+        candidates
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    ))
+}
+
 fn fetch_door_token(socket: Option<PathBuf>, name: &str) -> Result<Value> {
-    send_door_request(socket, &json!({ "door": name, "action": "token" }))
+    let dtok = resolve_door_token_for(name)?;
+    send_door_request(
+        socket,
+        &json!({ "door": name, "action": "token", "door_token": dtok }),
+    )
 }
 
 async fn run_door_cmd(sub: DoorCmd) -> Result<()> {

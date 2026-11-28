@@ -162,11 +162,19 @@ CREATE TABLE IF NOT EXISTS sent_across (
   to_position TEXT, sender_machine TEXT, created REAL
 );
 CREATE INDEX IF NOT EXISTS sent_across_created ON sent_across (created);
+CREATE TABLE IF NOT EXISTS records (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT, batch_id TEXT NOT NULL,
+  record_type TEXT NOT NULL, record_id TEXT, org TEXT NOT NULL,
+  host_id TEXT, ts TEXT, body TEXT NOT NULL, added REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS records_org_type ON records (org, record_type, seq);
 "#;
 
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct TlsConfig {
     pub socket: Option<String>,
+    pub host: Option<String>,
+    pub port: Option<u16>,
     pub cert: Option<String>,
     pub key: Option<String>,
 }
@@ -821,6 +829,15 @@ async fn handle_post_batches(
                     duplicates += 1;
                     continue;
                 }
+                let ts = data.get("ts").and_then(|v| v.as_str()).unwrap_or("");
+                let host_id = data.get("host_id").and_then(|v| v.as_str()).unwrap_or(&m.machine_id);
+                // Persist every accepted event record durably before issuing a committed receipt.
+                tx.execute(
+                    "INSERT INTO records (batch_id, record_type, record_id, org, host_id, ts, body, added)
+                     VALUES (?1, 'event', ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![batch_id, ev_id, org, host_id, ts, rec_str, now],
+                )
+                .map_err(|e| e.to_string())?;
                 accepted += 1;
                 *by_org.entry(org.to_string()).or_insert(0) += 1;
 
@@ -830,8 +847,6 @@ async fn handle_post_batches(
                         .and_then(|v| v.get("of.shape").and_then(|s| s.as_bool()))
                         .unwrap_or(false);
                     if !is_shape {
-                        let ts = data.get("ts").and_then(|v| v.as_str()).unwrap_or("");
-                        let host_id = data.get("host_id").and_then(|v| v.as_str()).unwrap_or(&m.machine_id);
                         let c_ins = tx
                             .execute(
                                 "INSERT OR IGNORE INTO coord (org, event_id, name, ts, host_id, record, added)
@@ -845,6 +860,34 @@ async fn handle_post_batches(
                     }
                 }
             } else if matches!(rtype, "transcript_record" | "hook_record" | "runtime_record") {
+                let rec_id = data
+                    .get("record_id")
+                    .or_else(|| data.get("id"))
+                    .or_else(|| data.get("event_id"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let ts = data.get("ts").or_else(|| data.get("received_at")).and_then(|v| v.as_str()).unwrap_or("");
+                let host_id = data.get("host_id").and_then(|v| v.as_str()).unwrap_or(&m.machine_id);
+                let body_str = serde_json::to_string(data).map_err(|e| e.to_string())?;
+                let mut h = Sha256::new();
+                h.update(format!("{rtype}\x1f{org}\x1f{rec_id}\x1f").as_bytes());
+                if rec_id.is_empty() {
+                    h.update(body_str.as_bytes());
+                }
+                let key = &h.finalize()[..16];
+                let inserted = tx
+                    .execute("INSERT OR IGNORE INTO seen (k) VALUES (?1)", params![key])
+                    .map_err(|e| e.to_string())?;
+                if inserted == 0 {
+                    duplicates += 1;
+                    continue;
+                }
+                tx.execute(
+                    "INSERT INTO records (batch_id, record_type, record_id, org, host_id, ts, body, added)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    params![batch_id, rtype, rec_id, org, host_id, ts, body_str, now],
+                )
+                .map_err(|e| e.to_string())?;
                 accepted += 1;
                 *by_org.entry(org.to_string()).or_insert(0) += 1;
             } else {
@@ -1389,6 +1432,58 @@ async fn handle_get_presence(
     (StatusCode::OK, Json(json!({ "holders": holders })))
 }
 
+fn verify_cross_org_grant(
+    cfg: &CoordConfig,
+    to_org: &str,
+    from_org: &str,
+    from_pos: &str,
+    to_pos: &str,
+    grant_id: &str,
+) -> Option<(String, String)> {
+    let org_cfg = cfg.orgs.as_ref()?.get(to_org)?;
+    let grants_path = org_cfg
+        .get("grants_file")
+        .or_else(|| org_cfg.get("grants"))
+        .and_then(|v| v.as_str())
+        .map(expand_home)?;
+    let owner_key = org_cfg
+        .get("owner_key")
+        .or_else(|| org_cfg.get("grant_pubkey"))
+        .and_then(|v| v.as_str())?;
+    let raw = fs::read_to_string(&grants_path).ok()?;
+    let yv: serde_yaml::Value = serde_yaml::from_str(&raw).ok()?;
+    let jv: Value = serde_json::to_value(yv).ok()?;
+    let grants = jv.get("grants").and_then(|v| v.as_array())?;
+    for g in grants {
+        if g.get("id").and_then(|v| v.as_str()) != Some(grant_id) {
+            continue;
+        }
+        if !of_lua_core::grants::verify_grant_signature(g, &[owner_key.to_string()]).unwrap_or(false) {
+            return None;
+        }
+        let scope = g.get("scope")?;
+        let org_ok = scope
+            .get("from_org")
+            .and_then(|v| v.as_str())
+            .map(|s| s == from_org || s == "*")
+            .unwrap_or(true);
+        let from_ok = scope
+            .get("from_positions")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().any(|x| x.as_str() == Some(from_pos) || x.as_str() == Some("*")))
+            .unwrap_or(true);
+        let to_ok = scope
+            .get("to_positions")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().any(|x| x.as_str() == Some(to_pos) || x.as_str() == Some("*")))
+            .unwrap_or(true);
+        if org_ok && from_ok && to_ok {
+            return Some(("grant".to_string(), format!("verified grant {grant_id}")));
+        }
+    }
+    None
+}
+
 async fn handle_post_messages(
     State(st): State<Arc<CoordState>>,
     headers: HeaderMap,
@@ -1426,6 +1521,7 @@ async fn handle_post_messages(
     let reply_to = body.get("reply_to").and_then(|v| v.as_str()).map(String::from);
     let grant_id = body.get("grant_id").and_then(|v| v.as_str()).map(String::from);
     let served = st.served.clone();
+    let cfg_c = st.cfg.clone();
     let db = Arc::clone(&st.db);
     let msg_notify = Arc::clone(&st.msg_notify);
 
@@ -1506,18 +1602,50 @@ async fn handle_post_messages(
             }
         };
 
-        let (authority, authority_reason) = if grant_id.is_some() {
-            ("unverified_claim", "no grant key configured")
+        let (authority, authority_reason) = if from_org != to_org {
+            // 1. Valid reply_to: allow reply back to the sender of an existing message addressed to us.
+            let valid_reply = if let Some(ref rt_id) = reply_to {
+                conn.query_row(
+                    "SELECT 1 FROM messages
+                     WHERE msg_id = ?1 AND from_org = ?2 AND to_org = ?3
+                       AND (to_position = ?4 OR from_position = ?5)",
+                    params![rt_id, to_org, from_org, from_pos, to_pos],
+                    |_| Ok(true),
+                )
+                .optional()
+                .unwrap_or(None)
+                .unwrap_or(false)
+            } else {
+                false
+            };
+
+            // 2. Verified grant: check configured org grants/owner_keys via of_lua_core::grants.
+            let verified_grant: Option<(String, String)> = if !valid_reply {
+                if let Some(ref gid) = grant_id {
+                    verify_cross_org_grant(&cfg_c, &to_org, &from_org, &from_pos, &to_pos, gid)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            if valid_reply {
+                ("reply".to_string(), "authorized by reply_to".to_string())
+            } else if let Some((auth, reason)) = verified_grant {
+                (auth, reason)
+            } else {
+                return Err(problem(
+                    StatusCode::FORBIDDEN,
+                    "forbidden",
+                    "cross-organization message requires a verified grant or matching reply_to",
+                ));
+            }
+        } else if grant_id.is_some() {
+            ("unverified_claim".to_string(), "same-org grant not checked".to_string())
         } else {
-            ("none", "no grant")
+            ("none".to_string(), "no grant".to_string())
         };
-        if from_org != to_org {
-            return Err(problem(
-                StatusCode::FORBIDDEN,
-                "forbidden",
-                "cross-organization message requires a verified grant or matching reply_to",
-            ));
-        }
 
         conn.execute(
             "INSERT INTO messages (msg_id, body_sha, to_org, to_position, from_org, from_position, text,
@@ -2259,16 +2387,27 @@ pub async fn run_from_config(config_path: Option<PathBuf>) -> Result<()> {
     }
 
     if let Some(ref tls) = cfg.tls {
-        if let (Some(ref sock_s), Some(ref cert_s), Some(ref key_s)) = (&tls.socket, &tls.cert, &tls.key) {
+        let cert_s = tls
+            .cert
+            .as_deref()
+            .ok_or_else(|| anyhow!("tls configured without tls.cert"))?;
+        let key_s = tls
+            .key
+            .as_deref()
+            .ok_or_else(|| anyhow!("tls configured without tls.key"))?;
+        let acceptor = load_tls_acceptor(&expand_home(cert_s), &expand_home(key_s))
+            .with_context(|| format!("loading TLS cert/key ({cert_s}, {key_s})"))?;
+        let mut tls_bound = false;
+        if let Some(ref sock_s) = tls.socket {
             let sock_path = expand_home(sock_s);
-            let acceptor = load_tls_acceptor(&expand_home(cert_s), &expand_home(key_s))?;
             let listener = bind_private_unix_socket(&sock_path)?;
             eprintln!("of-coord-rs: TLS Unix socket listening on {}", sock_path.display());
             let app_c = app.clone();
+            let acc_c = acceptor.clone();
             handles.push(tokio::spawn(async move {
                 loop {
                     let Ok((stream, _)) = listener.accept().await else { continue };
-                    let acc = acceptor.clone();
+                    let acc = acc_c.clone();
                     let r = app_c.clone();
                     tokio::spawn(async move {
                         if let Ok(tls_stream) = acc.accept(stream).await {
@@ -2277,6 +2416,35 @@ pub async fn run_from_config(config_path: Option<PathBuf>) -> Result<()> {
                     });
                 }
             }));
+            tls_bound = true;
+        }
+        if let Some(port) = tls.port {
+            let host = tls.host.as_deref().or(cfg.host.as_deref()).unwrap_or("0.0.0.0");
+            let addr: SocketAddr = format!("{host}:{port}")
+                .parse()
+                .with_context(|| format!("invalid TLS bind address {host}:{port}"))?;
+            let listener = tokio::net::TcpListener::bind(addr)
+                .await
+                .with_context(|| format!("binding TLS TCP listener on {addr}"))?;
+            eprintln!("of-coord-rs: TLS TCP listening on {addr}");
+            let app_c = app.clone();
+            let acc_c = acceptor.clone();
+            handles.push(tokio::spawn(async move {
+                loop {
+                    let Ok((stream, _)) = listener.accept().await else { continue };
+                    let acc = acc_c.clone();
+                    let r = app_c.clone();
+                    tokio::spawn(async move {
+                        if let Ok(tls_stream) = acc.accept(stream).await {
+                            serve_stream_http1(tls_stream, r).await;
+                        }
+                    });
+                }
+            }));
+            tls_bound = true;
+        }
+        if !tls_bound {
+            return Err(anyhow!("tls configured in server.yaml without tls.socket or tls.port"));
         }
     }
 

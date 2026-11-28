@@ -287,6 +287,10 @@ pub struct TokenDoorSpec {
     pub credential_username: Option<String>,
     #[serde(default)]
     pub extra_headers: HashMap<String, String>,
+    #[serde(default)]
+    pub emit_tokens_dir: Option<String>,
+    #[serde(default)]
+    pub identities: Option<Vec<String>>,
 }
 
 fn default_https_port() -> u16 {
@@ -784,7 +788,28 @@ struct CachedToken {
 
 struct TokenDoorRuntime {
     spec: TokenDoorSpec,
+    bindings: Vec<(String, String)>,
     cache: Mutex<Option<CachedToken>>,
+}
+
+fn verify_token_door_caller(bindings: &[(String, String)], dtok: &str) -> Result<String, String> {
+    if dtok.is_empty() {
+        return Err("unauthorized: missing door_token".into());
+    }
+    let b = dtok.as_bytes();
+    for (expected, identity) in bindings {
+        let a = expected.as_bytes();
+        if a.len() == b.len() {
+            let mut diff = 0u8;
+            for (x, y) in a.iter().zip(b.iter()) {
+                diff |= x ^ y;
+            }
+            if diff == 0 {
+                return Ok(identity.clone());
+            }
+        }
+    }
+    Err("unauthorized: invalid door_token".into())
 }
 
 fn sign_rs256_jwt(issuer: &str, pem_path: &Path) -> Result<String> {
@@ -889,7 +914,12 @@ fn decode_chunked(input: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-async fn get_or_mint_token(rt: &TokenDoorRuntime, org: &str, stores: &Arc<StoreDir>) -> Result<String> {
+async fn get_or_mint_token(
+    rt: &TokenDoorRuntime,
+    actor: &str,
+    org: &str,
+    stores: &Arc<StoreDir>,
+) -> Result<String> {
     let mut guard = rt.cache.lock().await;
     if let Some(c) = guard.as_ref() {
         if c.expires_at > Instant::now() + Duration::from_secs(300) {
@@ -904,13 +934,14 @@ async fn get_or_mint_token(rt: &TokenDoorRuntime, org: &str, stores: &Arc<StoreD
     let stores_c = Arc::clone(stores);
     let org_c = org.to_string();
     let dn = rt.spec.name.clone();
+    let actor_c = actor.to_string();
     tokio::task::spawn_blocking(move || {
         let _ = stores_c.record_audit_event(
             &org_c,
             &format!("door:{dn}"),
             "of.door_token_mint",
-            "supervisor",
-            &json!({ "door": dn }),
+            &actor_c,
+            &json!({ "door": dn, "actor": actor_c }),
         );
     });
     Ok(tok)
@@ -1240,11 +1271,34 @@ async fn start_doors_socket(
     let mut tok_map: HashMap<String, Arc<TokenDoorRuntime>> = HashMap::new();
     let mut active_names = Vec::new();
     for s in token_specs {
+        let emit_dir = s.emit_tokens_dir.as_deref().map(expand_home);
+        if let Some(dir) = &emit_dir {
+            fs::create_dir_all(dir)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+            }
+        }
+        let ids: Vec<String> = match &s.identities {
+            Some(list) if !list.is_empty() => list.clone(),
+            _ => vec!["default".to_string()],
+        };
+        let mut bindings = Vec::new();
+        for id in ids {
+            let dtok = if let Some(dir) = &emit_dir {
+                load_or_create_stable_token(&dir.join(format!("{id}.token")))?
+            } else {
+                random_door_token()?
+            };
+            bindings.push((dtok, id));
+        }
         active_names.push(format!("token:{}", s.name));
         tok_map.insert(
             s.name.clone(),
             Arc::new(TokenDoorRuntime {
                 spec: s,
+                bindings,
                 cache: Mutex::new(None),
             }),
         );
@@ -1362,16 +1416,21 @@ async fn start_doors_socket(
                                 },
                             }
                         } else {
+                            let dtok = req.get("door_token").and_then(|v| v.as_str()).unwrap_or("");
                             match dm.get(door) {
                                 None => json!({ "ok": false, "error": format!("unknown door {door:?}") }),
-                                Some(rt) => match get_or_mint_token(rt, &org_c, &st_c).await {
-                                    Ok(tok) => json!({
-                                        "ok": true,
-                                        "token": tok,
-                                        "host": rt.spec.credential_host,
-                                        "username": rt.spec.credential_username,
-                                    }),
-                                    Err(e) => json!({ "ok": false, "error": e.to_string() }),
+                                Some(rt) => match verify_token_door_caller(&rt.bindings, dtok) {
+                                    Err(reason) => json!({ "ok": false, "error": reason }),
+                                    Ok(actor) => match get_or_mint_token(rt, &actor, &org_c, &st_c).await {
+                                        Ok(tok) => json!({
+                                            "ok": true,
+                                            "actor": actor,
+                                            "token": tok,
+                                            "host": rt.spec.credential_host,
+                                            "username": rt.spec.credential_username,
+                                        }),
+                                        Err(e) => json!({ "ok": false, "error": e.to_string() }),
+                                    },
                                 },
                             }
                         };
@@ -1570,7 +1629,30 @@ fn url_encode_form(s: &str) -> String {
     out
 }
 
-async fn send_upstream_http(
+struct ChannelByteStream {
+    rx: tokio::sync::mpsc::Receiver<std::io::Result<axum::body::Bytes>>,
+}
+
+impl futures_core::Stream for ChannelByteStream {
+    type Item = std::io::Result<axum::body::Bytes>;
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        self.rx.poll_recv(cx)
+    }
+}
+
+struct UpstreamHttpStream {
+    status_code: u16,
+    content_type: String,
+    mcp_session_id: Option<String>,
+    is_chunked: bool,
+    prefix: Vec<u8>,
+    stream: Box<dyn tokio::io::AsyncRead + Unpin + Send>,
+}
+
+async fn open_upstream_http(
     method: &str,
     url: &str,
     bearer: Option<&str>,
@@ -1578,7 +1660,7 @@ async fn send_upstream_http(
     accept: Option<&str>,
     mcp_session_id: Option<&str>,
     body: &[u8],
-) -> Result<(u16, String, Option<String>, Vec<u8>)> {
+) -> Result<UpstreamHttpStream> {
     let parsed = parse_http_url(url)?;
     let host_hdr = if (parsed.is_https && parsed.port == 443) || (!parsed.is_https && parsed.port == 80) {
         parsed.host.clone()
@@ -1590,7 +1672,9 @@ async fn send_upstream_http(
         parsed.path_and_query
     );
     if let Some(tok) = bearer {
-        head.push_str(&format!("Authorization: Bearer {tok}\r\n"));
+        if !tok.is_empty() {
+            head.push_str(&format!("Authorization: Bearer {tok}\r\n"));
+        }
     }
     if let Some(ct) = content_type {
         head.push_str(&format!("Content-Type: {ct}\r\n"));
@@ -1607,30 +1691,44 @@ async fn send_upstream_http(
     head.push_str("\r\n");
 
     let tcp = TcpStream::connect((parsed.host.as_str(), parsed.port)).await?;
-    let mut raw = Vec::new();
-    if parsed.is_https {
+    let mut boxed: Box<dyn tokio::io::AsyncRead + Unpin + Send> = if parsed.is_https {
         let tls = build_webpki_tls_connector();
         let sni = parse_server_name(&parsed.host)?;
-        let mut stream = tls.connect(sni, tcp).await?;
-        stream.write_all(head.as_bytes()).await?;
+        let mut s = tls.connect(sni, tcp).await?;
+        s.write_all(head.as_bytes()).await?;
         if !body.is_empty() {
-            stream.write_all(body).await?;
+            s.write_all(body).await?;
         }
-        stream.read_to_end(&mut raw).await?;
+        s.flush().await?;
+        Box::new(s)
     } else {
-        let mut stream = tcp;
-        stream.write_all(head.as_bytes()).await?;
+        let mut s = tcp;
+        s.write_all(head.as_bytes()).await?;
         if !body.is_empty() {
-            stream.write_all(body).await?;
+            s.write_all(body).await?;
         }
-        stream.read_to_end(&mut raw).await?;
-    }
+        s.flush().await?;
+        Box::new(s)
+    };
 
-    let sep = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| anyhow!("malformed HTTP response from upstream"))?;
-    let head_str = std::str::from_utf8(&raw[..sep]).unwrap_or("");
+    // Read ONLY up to the HTTP response header boundary (\r\n\r\n) so SSE streams stay live.
+    let mut buf = Vec::with_capacity(4096);
+    let mut tmp = [0u8; 4096];
+    let sep = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+        if buf.len() > 64 * 1024 {
+            return Err(anyhow!("upstream HTTP response headers exceeded 64 KiB"));
+        }
+        let n = boxed.read(&mut tmp).await?;
+        if n == 0 {
+            return Err(anyhow!("malformed HTTP response from upstream (EOF before headers)"));
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    };
+
+    let head_str = std::str::from_utf8(&buf[..sep]).unwrap_or("");
     let status_line = head_str.lines().next().unwrap_or("");
     let status_code = status_line
         .split_whitespace()
@@ -1654,13 +1752,146 @@ async fn send_upstream_http(
             }
         }
     }
-    let body_raw = &raw[sep + 4..];
-    let body_bytes = if is_chunked {
-        decode_chunked(body_raw)?
+    let prefix = buf[sep + 4..].to_vec();
+    Ok(UpstreamHttpStream {
+        status_code,
+        content_type: resp_ct,
+        mcp_session_id: resp_sid,
+        is_chunked,
+        prefix,
+        stream: boxed,
+    })
+}
+
+async fn finish_buffered_http(mut up: UpstreamHttpStream) -> Result<(u16, String, Option<String>, Vec<u8>)> {
+    let mut raw = up.prefix;
+    up.stream.read_to_end(&mut raw).await?;
+    let body_bytes = if up.is_chunked {
+        decode_chunked(&raw)?
     } else {
-        body_raw.to_vec()
+        raw
     };
-    Ok((status_code, resp_ct, resp_sid, body_bytes))
+    Ok((up.status_code, up.content_type, up.mcp_session_id, body_bytes))
+}
+
+fn spawn_sse_proxy_body(
+    mut up: UpstreamHttpStream,
+    filter_tools: bool,
+    allow_tools: Vec<String>,
+    deny_tools: Vec<String>,
+) -> axum::body::Body {
+    let (tx, rx) = tokio::sync::mpsc::channel::<std::io::Result<axum::body::Bytes>>(32);
+    tokio::spawn(async move {
+        let mut raw_buf = up.prefix;
+        let mut pending_lines = String::new();
+        let mut tmp = [0u8; 8192];
+        let mut eof = false;
+
+        loop {
+            let decoded_chunk: Vec<u8> = if up.is_chunked {
+                let mut out = Vec::new();
+                let mut consumed = 0usize;
+                let mut done_chunked = false;
+                while consumed < raw_buf.len() {
+                    let Some(crlf) = raw_buf[consumed..].windows(2).position(|w| w == b"\r\n") else {
+                        break;
+                    };
+                    let sz_s = std::str::from_utf8(&raw_buf[consumed..consumed + crlf])
+                        .unwrap_or("")
+                        .split(';')
+                        .next()
+                        .unwrap_or("")
+                        .trim();
+                    let Ok(sz) = usize::from_str_radix(sz_s, 16) else {
+                        done_chunked = true;
+                        break;
+                    };
+                    let data_start = consumed + crlf + 2;
+                    if sz == 0 {
+                        done_chunked = true;
+                        consumed = raw_buf.len();
+                        break;
+                    }
+                    if data_start + sz + 2 > raw_buf.len() {
+                        break;
+                    }
+                    out.extend_from_slice(&raw_buf[data_start..data_start + sz]);
+                    consumed = data_start + sz + 2;
+                }
+                if consumed > 0 {
+                    raw_buf.drain(..consumed);
+                }
+                if done_chunked {
+                    eof = true;
+                }
+                out
+            } else {
+                std::mem::take(&mut raw_buf)
+            };
+
+            if !decoded_chunk.is_empty() {
+                if filter_tools {
+                    pending_lines.push_str(&String::from_utf8_lossy(&decoded_chunk));
+                    let mut out_text = String::new();
+                    while let Some(nl) = pending_lines.find('\n') {
+                        let line = pending_lines[..=nl].to_string();
+                        pending_lines.drain(..=nl);
+                        if let Some(filtered) = filter_mcp_tools_list_body(
+                            line.as_bytes(),
+                            "text/event-stream",
+                            &allow_tools,
+                            &deny_tools,
+                        ) {
+                            out_text.push_str(&String::from_utf8_lossy(&filtered));
+                            if !out_text.ends_with('\n') {
+                                out_text.push('\n');
+                            }
+                        } else {
+                            out_text.push_str(&line);
+                        }
+                    }
+                    if !out_text.is_empty() && tx.send(Ok(axum::body::Bytes::from(out_text))).await.is_err() {
+                        return;
+                    }
+                } else if tx.send(Ok(axum::body::Bytes::from(decoded_chunk))).await.is_err() {
+                    return;
+                }
+            }
+
+            if eof {
+                if filter_tools && !pending_lines.is_empty() {
+                    let _ = tx.send(Ok(axum::body::Bytes::from(pending_lines))).await;
+                }
+                break;
+            }
+            match up.stream.read(&mut tmp).await {
+                Ok(0) => {
+                    eof = true;
+                }
+                Ok(n) => {
+                    raw_buf.extend_from_slice(&tmp[..n]);
+                }
+                Err(e) => {
+                    let _ = tx.send(Err(e)).await;
+                    break;
+                }
+            }
+        }
+    });
+    axum::body::Body::from_stream(ChannelByteStream { rx })
+}
+
+async fn send_upstream_http(
+    method: &str,
+    url: &str,
+    bearer: Option<&str>,
+    content_type: Option<&str>,
+    accept: Option<&str>,
+    mcp_session_id: Option<&str>,
+    body: &[u8],
+) -> Result<(u16, String, Option<String>, Vec<u8>)> {
+    let up = open_upstream_http(method, url, bearer, content_type, accept, mcp_session_id, body).await?;
+    finish_buffered_http(up).await
 }
 
 async fn get_mcp_bearer(state: &McpDoorState, force_refresh: bool) -> Result<Option<String>> {
@@ -1852,7 +2083,7 @@ async fn handle_mcp_door_request(
         }
     };
 
-    let mut upstream_res = send_upstream_http(
+    let mut upstream_res = open_upstream_http(
         method.as_str(),
         &state.upstream_url,
         bearer.as_deref(),
@@ -1864,35 +2095,50 @@ async fn handle_mcp_door_request(
     .await;
 
     // On HTTP 401 with OAuth configured, force-refresh once and retry
-    if let Ok((401, _, _, _)) = upstream_res {
-        if state.oauth_path.is_some() {
-            if let Ok(new_bearer) = get_mcp_bearer(&state, true).await {
-                upstream_res = send_upstream_http(
-                    method.as_str(),
-                    &state.upstream_url,
-                    new_bearer.as_deref(),
-                    req_ct,
-                    req_accept,
-                    req_sid,
-                    &body,
-                )
-                .await;
-            }
+    if matches!(&upstream_res, Ok(up) if up.status_code == 401) && state.oauth_path.is_some() {
+        if let Ok(new_bearer) = get_mcp_bearer(&state, true).await {
+            upstream_res = open_upstream_http(
+                method.as_str(),
+                &state.upstream_url,
+                new_bearer.as_deref(),
+                req_ct,
+                req_accept,
+                req_sid,
+                &body,
+            )
+            .await;
         }
     }
 
-    let (st, resp_ct, resp_sid, mut resp_body) = match upstream_res {
+    let up = match upstream_res {
         Ok(r) => r,
         Err(e) => {
             return (StatusCode::BAD_GATEWAY, format!("{{\"error\":\"upstream error: {e}\"}}\n")).into_response();
         }
     };
 
-    if rpc_method == "tools/list" && (200..300).contains(&st) {
-        if let Some(filtered) = filter_mcp_tools_list_body(&resp_body, &resp_ct, &bound.allow_tools, &bound.deny_tools) {
-            resp_body = filtered;
+    let st = up.status_code;
+    let resp_ct = up.content_type.clone();
+    let resp_sid = up.mcp_session_id.clone();
+    let is_sse = resp_ct.to_ascii_lowercase().contains("text/event-stream");
+    let filter_tools = rpc_method == "tools/list" && (200..300).contains(&st);
+
+    let resp_axum_body = if is_sse {
+        spawn_sse_proxy_body(up, filter_tools, bound.allow_tools.clone(), bound.deny_tools.clone())
+    } else {
+        let (_, _, _, mut resp_body) = match finish_buffered_http(up).await {
+            Ok(r) => r,
+            Err(e) => {
+                return (StatusCode::BAD_GATEWAY, format!("{{\"error\":\"upstream body error: {e}\"}}\n")).into_response();
+            }
+        };
+        if filter_tools {
+            if let Some(filtered) = filter_mcp_tools_list_body(&resp_body, &resp_ct, &bound.allow_tools, &bound.deny_tools) {
+                resp_body = filtered;
+            }
         }
-    }
+        axum::body::Body::from(resp_body)
+    };
 
     let stores_c = Arc::clone(&state.stores);
     let org_c = state.org.clone();
@@ -1929,7 +2175,7 @@ async fn handle_mcp_door_request(
         }
     }
     builder
-        .body(axum::body::Body::from(resp_body))
+        .body(resp_axum_body)
         .unwrap_or_else(|_| (StatusCode::INTERNAL_SERVER_ERROR, "response build error").into_response())
 }
 
@@ -2166,8 +2412,19 @@ mod tests {
         assert_eq!(method, "GET");
         assert_eq!(path, "/api/v1/namespaces?timeout=32s");
         assert!(out_s.starts_with("GET /api/v1/namespaces?timeout=32s HTTP/1.1\r\n"));
-        assert!(out_s.contains("Authorization: Bearer real-tok\r\n"));
+        assert_eq!(out_s.contains("Authorization: Bearer real-tok\r\n"), true);
         assert!(!out_s.contains("abc999"));
+    }
+
+    #[test]
+    fn token_door_authorizes_bound_position_and_rejects_others() {
+        let bindings = vec![
+            ("tok-pos-a".to_string(), "pos_a".to_string()),
+            ("tok-pos-b".to_string(), "pos_b".to_string()),
+        ];
+        assert_eq!(verify_token_door_caller(&bindings, "tok-pos-a").unwrap(), "pos_a");
+        assert!(verify_token_door_caller(&bindings, "wrong-tok").is_err());
+        assert!(verify_token_door_caller(&bindings, "").is_err());
     }
 
     #[test]

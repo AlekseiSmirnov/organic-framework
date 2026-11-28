@@ -201,8 +201,25 @@ pub fn bind_private_unix_socket(sock_path: &PathBuf) -> Result<UnixListener> {
             std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
         }
     }
-    if sock_path.exists() {
-        let _ = std::fs::remove_file(sock_path);
+    if let Ok(meta) = std::fs::symlink_metadata(sock_path) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileTypeExt;
+            if !meta.file_type().is_socket() {
+                anyhow::bail!(
+                    "refusing to unlink non-socket path {}; fix socket path configuration",
+                    sock_path.display()
+                );
+            }
+            // Probe whether another live daemon already owns this Unix socket.
+            if std::os::unix::net::UnixStream::connect(sock_path).is_ok() {
+                anyhow::bail!(
+                    "refusing to replace live Unix socket {}; another daemon is already listening",
+                    sock_path.display()
+                );
+            }
+        }
+        std::fs::remove_file(sock_path)?;
     }
     let listener = UnixListener::bind(sock_path)?;
     #[cfg(unix)]

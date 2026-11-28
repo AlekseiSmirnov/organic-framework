@@ -192,17 +192,18 @@ def collect_unified_rows_and_sessions(
             claude_live[d] = []
     if claude_dirs:
         try:
-            st_rows = of_capacity.status_rows(claude_dirs, probe=probe, fresh=fresh)
-        except Exception:
+            st_rows = of_capacity.status(positions, dirs=claude_dirs, probe=probe, fresh=fresh)
+        except Exception as e:
+            print(f"of-capacity-v2: warning: Claude capacity collection failed: {e}", file=sys.stderr)
             st_rows = []
         for r in st_rows:
-            cdir = r.get("config_dir") or ""
+            cdir = r.get("dir") or r.get("config_dir") or ""
             rows.append({
                 "config_dir": cdir,
                 "seat": of_accounts.name_of(cdir) if cdir else "claude",
                 "harness": "claude-code",
                 "tier": r.get("tier") or "default_claude_ai",
-                "logged_in": bool(r.get("logged_in")),
+                "logged_in": bool(r.get("logged_in", r.get("status") != "logged_out")),
                 "rejected": r.get("status") == "rejected",
                 "windows": r.get("windows") or {},
                 "observed_at": r.get("observed_at"),
@@ -232,16 +233,23 @@ def collect_unified_rows_and_sessions(
         sid = (holder.get("session") or "").strip() if isinstance(holder, dict) else ""
         if not sid:
             continue
+        hist_entry = history.get(pname)
+        last_moved_ts = int(hist_entry.get("ts") or 0) if isinstance(hist_entry, dict) else int(hist_entry or 0)
+        recorded_home = hist_entry.get("to_home") if isinstance(hist_entry, dict) else None
         if sid in by_claude_sid:
             sessions.append({
                 "position": pname,
                 "session": sid,
                 "config_dir": by_claude_sid[sid],
                 "harness": "claude-code",
-                "last_moved_ts": int(history.get(pname) or 0),
+                "last_moved_ts": last_moved_ts,
             })
             continue
-        for s in seats:
+        # Prefer the recorded destination seat after a Codex move when the rollout exists in both seats.
+        ordered_seats = list(seats)
+        if recorded_home:
+            ordered_seats.sort(key=lambda s: 0 if os.path.abspath(s["home"]) == os.path.abspath(recorded_home) else 1)
+        for s in ordered_seats:
             if find_codex_rollout(s["home"], sid):
                 seat_pos_counts[s["home"]] = seat_pos_counts.get(s["home"], 0) + 1
                 sessions.append({
@@ -249,7 +257,7 @@ def collect_unified_rows_and_sessions(
                     "session": sid,
                     "config_dir": s["home"],
                     "harness": "codex",
-                    "last_moved_ts": int(history.get(pname) or 0),
+                    "last_moved_ts": last_moved_ts,
                 })
                 break
 
@@ -436,7 +444,7 @@ def cmd_move_codex(args) -> int:
                 os.symlink(s_path, d_path)
 
         hist = load_move_history(state_dir)
-        hist[args.position] = int(time.time())
+        hist[args.position] = {"ts": int(time.time()), "to_home": dst_home}
         save_move_history(state_dir, hist)
 
     print(json.dumps(steps, indent=2))

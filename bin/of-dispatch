@@ -138,8 +138,9 @@ def main():
             stdin_bytes = sys.stdin.buffer.read()
         res = of_impl.resolve(tool=tool, argv=args, env=os.environ, cwd=os.getcwd(), stdin_bytes=stdin_bytes)
 
-        # Strangler-Fig fast path: v2 Bench/Rust orgs run PreToolUse directly on Rust hook.sock / of-hook-rs
-        if res.get("bench") and _is_pre_tool_use(tool, args):
+        # Strangler-Fig routing: for v2 Bench/Rust orgs, route PreToolUse and supported native verbs
+        # through the selected organization's v2 runtime so config/organization.lua is authoritative.
+        if res.get("bench"):
             org_entry = of_impl.find_org(res["org"]) if res.get("org") else None
             if org_entry is None:
                 org_entry = of_impl.match_org_by_path(os.getcwd())
@@ -148,11 +149,35 @@ def main():
                 if isinstance(org_entry, dict) and org_entry.get("path")
                 else None
             )
-            if org_path and os.path.isfile(os.path.join(org_path, "Benchfile.lock")):
+            has_lock = bool(org_path and os.path.isfile(os.path.join(org_path, "Benchfile.lock")))
+            if has_lock and _is_pre_tool_use(tool, args):
                 return _dispatch_rust_pre_tool_use(org_path, stdin_bytes)
+            if has_lock and tool == "of" and os.environ.get("OF_USE_PYTHON") != "1":
+                of_rs = shutil.which("of-rs") or os.path.expanduser("~/.local/bin/of-rs")
+                verb = args[0] if args else ""
+                native_ok = (
+                    (verb == "status" and len(args) >= 2 and args[1] in ("working", "waiting", "idle", "done")
+                     and not any(a in ("-h", "--help", "--json") for a in args))
+                    or (verb == "who" and not any(a.startswith("-") and a != "--org" for a in args[1:]))
+                    or (verb == "asks" and not any(
+                        a in ("answer", "answered", "withdraw", "deliver", "deny", "reopen", "check")
+                        or (a.startswith("-") and a not in ("--chat", "--all", "--org"))
+                        for a in args[1:]))
+                    or (verb == "send" and not any(a in ("-h", "--help", "--grant", "--file", "--dry-run") for a in args[1:]))
+                    or (verb == "inbox" and "--mine" in args[1:] and not any(a in ("-h", "--help", "--taken", "--all", "--json") for a in args[1:]))
+                    or (verb == "ask" and not any(a in ("-h", "--help", "--amend", "--task", "--escalates", "--yes", "--command", "--where", "--file") for a in args[1:]))
+                )
+                if native_ok and of_rs and os.path.isfile(of_rs):
+                    env = dict(os.environ)
+                    env["OF_IMPL_ACTIVE"] = res["name"]
+                    if res.get("org") and not env.get("OF_ORG"):
+                        env["OF_ORG"] = res["org"]
+                    os.execve(of_rs, [of_rs, "cli", *args], env)
 
         env = dict(os.environ)
         env["OF_IMPL_ACTIVE"] = res["name"]
+        if res.get("org") and not env.get("OF_ORG"):
+            env["OF_ORG"] = res["org"]
         exe = res["executable"]
         cmd = [exe, *args]
         if stdin_bytes is not None:

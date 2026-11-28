@@ -408,61 +408,91 @@ fn collect_texts(val: &Value, out: &mut Vec<String>) {
 fn insert_event_record(conn: &Connection, obj: &Value) -> Result<()> {
     let event_id = obj
         .get("event_id")
+        .or_else(|| obj.get("of.event.id"))
         .and_then(|v| v.as_str())
         .ok_or_else(|| anyhow!("missing event_id"))?;
     let ts = obj
         .get("ts")
+        .or_else(|| obj.get("timestamp"))
         .and_then(|v| v.as_str())
         .ok_or_else(|| anyhow!("missing ts"))?;
     let name = obj
         .get("name")
+        .or_else(|| obj.get("event.name"))
         .and_then(|v| v.as_str())
         .ok_or_else(|| anyhow!("missing name"))?;
-    let schema = obj.get("schema").and_then(|v| v.as_i64()).unwrap_or(1);
+    let schema = obj
+        .get("schema")
+        .or_else(|| obj.get("of.schema"))
+        .and_then(|v| v.as_i64())
+        .unwrap_or(1);
     let host_id = obj
         .pointer("/host/id")
         .or_else(|| obj.get("host_id"))
+        .or_else(|| obj.get("host.id"))
         .and_then(|v| v.as_str());
     let host_name = obj
         .pointer("/host/name")
         .or_else(|| obj.get("host_name"))
+        .or_else(|| obj.get("host.name"))
         .and_then(|v| v.as_str());
     let session_id = obj
         .pointer("/session/id")
         .or_else(|| obj.get("session_id"))
+        .or_else(|| obj.get("gen_ai.conversation.id"))
         .and_then(|v| v.as_str());
-    let position = obj.get("position").and_then(|v| v.as_str());
-    let org = obj.get("org").and_then(|v| v.as_str());
-    let source = obj.get("source").and_then(|v| v.as_str());
+    let position = obj
+        .get("position")
+        .or_else(|| obj.get("gen_ai.agent.name"))
+        .and_then(|v| v.as_str());
+    let org = obj
+        .get("org")
+        .or_else(|| obj.get("of.org"))
+        .and_then(|v| v.as_str());
+    let source = obj
+        .get("source")
+        .or_else(|| obj.get("of.source"))
+        .and_then(|v| v.as_str());
     let harness_name = obj
         .pointer("/harness/name")
         .or_else(|| obj.get("harness_name"))
+        .or_else(|| obj.get("of.harness.name"))
         .and_then(|v| v.as_str());
     let harness_version = obj
         .pointer("/harness/version")
         .or_else(|| obj.get("harness_version"))
+        .or_else(|| obj.get("of.harness.version"))
         .and_then(|v| v.as_str());
     let config_dir = obj
         .pointer("/harness/config_dir")
         .or_else(|| obj.get("config_dir"))
+        .or_else(|| obj.get("of.config_dir"))
         .and_then(|v| v.as_str());
     let model = obj
         .pointer("/harness/model")
         .or_else(|| obj.get("model"))
+        .or_else(|| obj.get("gen_ai.request.model"))
         .and_then(|v| v.as_str());
     let cwd = obj
         .pointer("/session/cwd")
         .or_else(|| obj.get("cwd"))
+        .or_else(|| obj.get("of.cwd"))
         .and_then(|v| v.as_str());
     let workplace = obj
         .pointer("/session/workplace")
         .or_else(|| obj.get("workplace"))
+        .or_else(|| obj.get("of.workplace"))
         .and_then(|v| v.as_str());
     let transcript = obj
         .pointer("/session/transcript")
         .or_else(|| obj.get("transcript"))
+        .or_else(|| obj.get("of.transcript"))
         .and_then(|v| v.as_str());
-    let payload_val = obj.get("payload").cloned().unwrap_or_else(|| json!({}));
+    let payload_val = obj
+        .get("payload")
+        .or_else(|| obj.get("of.payload"))
+        .cloned()
+        .unwrap_or_else(|| json!({}));
     let payload_str = serde_json::to_string(&payload_val)?;
     let raw_ref = obj.get("raw_ref").and_then(|v| v.as_str());
     let record_str = serde_json::to_string(obj)?;
@@ -609,6 +639,7 @@ pub fn drain_spool(conn: &Connection, state_dir: &Path, budget: Duration) -> Res
             let mut done = 0usize;
             let mut stopped_early = false;
 
+            let mut failed_lines: Vec<&str> = Vec::new();
             if conn.execute_batch("BEGIN IMMEDIATE").is_err() {
                 return Ok(count);
             }
@@ -622,14 +653,21 @@ pub fn drain_spool(conn: &Connection, state_dir: &Path, budget: Duration) -> Res
                     done = idx + 1;
                     continue;
                 }
-                if let Ok(obj) = serde_json::from_str::<Value>(trimmed) {
-                    let res = if kind == "events.jsonl" {
-                        insert_event_record(conn, &obj)
-                    } else {
-                        insert_hook_record(conn, &obj)
-                    };
-                    if res.is_ok() {
-                        count += 1;
+                match serde_json::from_str::<Value>(trimmed) {
+                    Ok(obj) => {
+                        let res = if kind == "events.jsonl" {
+                            insert_event_record(conn, &obj)
+                        } else {
+                            insert_hook_record(conn, &obj)
+                        };
+                        if res.is_ok() {
+                            count += 1;
+                        } else {
+                            failed_lines.push(trimmed);
+                        }
+                    }
+                    Err(_) => {
+                        failed_lines.push(trimmed);
                     }
                 }
                 done = idx + 1;
@@ -639,10 +677,16 @@ pub fn drain_spool(conn: &Connection, state_dir: &Path, budget: Duration) -> Res
                 return Ok(count);
             }
 
-            if stopped_early && done < lines.len() {
-                let rest = lines[done..].join("\n");
+            if (stopped_early && done < lines.len()) || !failed_lines.is_empty() {
+                let mut retain: Vec<&str> = failed_lines;
+                if stopped_early && done < lines.len() {
+                    retain.extend(lines[done..].iter().copied().filter(|l| !l.trim().is_empty()));
+                }
+                let rest = retain.join("\n") + "\n";
                 let _ = write_atomic_private(&work, rest.as_bytes());
-                return Ok(count);
+                if stopped_early {
+                    return Ok(count);
+                }
             } else {
                 let _ = fs::remove_file(&work);
             }
@@ -1603,13 +1647,16 @@ pub fn run_listen(opts: ListenOpts) -> Result<()> {
         for lv in &cfg.lua_views {
             let cur = lv_cursor.get(&lv.name).copied().unwrap_or(0);
             let prev_t = lv_last.get(&lv.name).copied().unwrap_or(0.0);
-            let should_run = if let Some(iv) = lv.interval_s {
-                now - prev_t >= iv as f64
-            } else if top > cur && now - prev_t >= lv.min_gap_s as f64 {
+            let has_trigger = if top > cur && lv.interval_s.is_none() {
                 check_event_trigger(&conn, cur, top, &lv.trigger_events, lv.trigger_events.is_empty())
                     .unwrap_or(false)
             } else {
                 false
+            };
+            let should_run = if let Some(iv) = lv.interval_s {
+                now - prev_t >= iv as f64
+            } else {
+                has_trigger && (now - prev_t >= lv.min_gap_s as f64)
             };
             if should_run {
                 lv_last.insert(lv.name.clone(), now);
@@ -1629,7 +1676,9 @@ pub fn run_listen(opts: ListenOpts) -> Result<()> {
                         tm.insert(lv.name.clone(), json!({ "at": now, "every": iv }));
                     }
                 }
-            } else if top > cur && lv.interval_s.is_none() {
+            } else if top > cur && lv.interval_s.is_none() && !has_trigger {
+                // Only advance past non-triggering events; debounced trigger events stay pending
+                // until min_gap_s elapses so they are projected even if no further event arrives.
                 lv_cursor.insert(lv.name.clone(), top);
                 let _ = conn.execute(
                     "INSERT OR REPLACE INTO listener_cursor (processor, version, last_rowid, updated_at) VALUES (?, ?, ?, ?)",

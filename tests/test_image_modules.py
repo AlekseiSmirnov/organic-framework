@@ -70,7 +70,10 @@ NOT_IN_IMAGE = {
                                                 "accepts decisions and never proposes one",
                   "of_events.card_ref": "a machine asks its organization's server for a card id; in the image no "
                                         "orgs.yaml names a server, so the import is never reached, and it sits in a "
-                                        "try that files the ask without an id"},
+                                        "try that files the ask without an id",
+                  "of_events._append_via_server": "sandboxed client fallback when local of.db and spool/ are "
+                                                  "read-only (EROFS); the server image writes to its own store and "
+                                                  "never reaches this path, which sits inside a try"},
     "of_guard": {"of_credentials.report": "`of credentials`, on a machine",
                  "of_grants.shape_warnings": "`of registry check`, on a machine"},
     "of_hook": {f"{m}.{f}": "inside a try that goes on without the collector"

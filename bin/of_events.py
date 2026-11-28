@@ -466,6 +466,8 @@ def _append_via_server(rec, raw_ref=None):
         org = rec.get("of.org") or os.environ.get("OF_ORG") or ""
         servers = of_ship.org_servers(cfg)
         url = servers.get(org) or cfg["server_url"]
+        rec_copy = dict(rec)
+        rec_copy["of.sandbox_shipped"] = True
         data = {
             "tenant_id": cfg["tenant"],
             "host_id": rec.get("host.id") or machine_id(),
@@ -482,7 +484,7 @@ def _append_via_server(rec, raw_ref=None):
             "model": rec.get("gen_ai.request.model") or "",
             "payload": json.dumps(rec.get("of.payload") or {}, ensure_ascii=False),
             "raw_ref": raw_ref or "",
-            "record": json.dumps(rec, ensure_ascii=False),
+            "record": json.dumps(rec_copy, ensure_ascii=False),
         }
         receipt = of_client.Client(url).send_batch([{"type": "event", "data": data}])
         return int((receipt or {}).get("accepted") or 0) > 0

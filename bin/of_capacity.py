@@ -900,11 +900,7 @@ def muse_usage(runner=subprocess.run, timeout=60):
     if sys.platform != "darwin":
         return None
     import of_subagent
-    import of_keychain
     try:
-        ok, why = of_subagent.muse_protected()
-        if not ok:
-            return {"error": f"muse keychain not protected: {why}"[:300]}
         with tempfile.TemporaryDirectory(prefix="of-muse-usage-") as run_dir:
             work = os.path.join(run_dir, "work")
             os.makedirs(work)
@@ -916,11 +912,9 @@ def muse_usage(runner=subprocess.run, timeout=60):
             prof = os.path.join(run_dir, "sandbox.sb")
             with open(prof, "w") as fh:
                 fh.write(of_subagent.sandbox_profile(run_dir, reads, writes))
-            hold_path = os.path.join(of_subagent.muse_login_dir(), "keychain.hold")
-            with of_keychain.Held(of_subagent.muse_keychain(), of_subagent.muse_pw_file(), hold_path):
-                r = runner(["/usr/bin/sandbox-exec", "-f", prof, argv[0], "usage", "--json"], env=env,
-                           capture_output=True, text=True, timeout=timeout, cwd=work, stdin=subprocess.DEVNULL)
-    except (of_subagent.SubagentError, of_keychain.KeychainError, OSError, subprocess.SubprocessError) as e:
+            r = runner(["/usr/bin/sandbox-exec", "-f", prof, argv[0], "usage", "--json"], env=env,
+                       capture_output=True, text=True, timeout=timeout, cwd=work, stdin=subprocess.DEVNULL)
+    except (of_subagent.SubagentError, OSError, subprocess.SubprocessError) as e:
         return {"error": str(e)[:300]}
     try:
         d = json.loads(r.stdout or "")

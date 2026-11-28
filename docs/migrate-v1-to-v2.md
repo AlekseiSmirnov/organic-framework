@@ -92,7 +92,7 @@ python3 ~/of-v2/organic-framework/bin/of_org_lua.py "$ORG_DIR" --apply
 2. **Seed the 5 required `app/objects/*.lua` state-machine models** from the package generator templates (`of-standard` validates that `question`, `task`, `handover`, `position`, and `diff` objects exist before locking):
    ```bash
    mkdir -p "$ORG_DIR/app/objects"
-   cp ~/of-v2/packages/of-asks/generators/asks/app/objects/*.lua \
+   cp ~/of-v2/packages/of-asks/generators/question/app/objects/*.lua \
       ~/of-v2/packages/of-handover/generators/handover/app/objects/*.lua \
       ~/of-v2/packages/of-organizational-structure/generators/structure/app/objects/*.lua \
       "$ORG_DIR/app/objects/"

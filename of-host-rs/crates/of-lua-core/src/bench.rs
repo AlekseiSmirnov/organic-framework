@@ -253,11 +253,75 @@ struct MethodMeta {
     commands: Map<String, Value>,
     configs: BTreeMap<String, bool>,
     setting_names: HashSet<String>,
+    setting_specs: BTreeMap<String, (String, Vec<String>)>,
     setting_defaults: Map<String, Value>,
     setting_durations: Vec<String>,
     expects: BTreeMap<String, Vec<String>>,
     extendable: HashSet<String>,
     webapps: Vec<Value>,
+}
+
+fn validate_setting_value(set_rel: &str, k: &str, v: &Value, ty: &str, enum_vals: &[String]) -> Result<Value> {
+    match ty {
+        "number" | "float" => {
+            if !v.is_number() {
+                bail!("{set_rel}: setting {k:?} expects type {ty:?}, got {v}");
+            }
+            Ok(v.clone())
+        }
+        "integer" | "int" => {
+            if !(v.is_i64() || v.is_u64()) {
+                bail!("{set_rel}: setting {k:?} expects type {ty:?}, got {v}");
+            }
+            Ok(v.clone())
+        }
+        "boolean" | "bool" => {
+            if !v.is_boolean() {
+                bail!("{set_rel}: setting {k:?} expects type {ty:?}, got {v}");
+            }
+            Ok(v.clone())
+        }
+        "string" => {
+            if !v.is_string() {
+                bail!("{set_rel}: setting {k:?} expects type \"string\", got {v}");
+            }
+            Ok(v.clone())
+        }
+        "duration" => {
+            if let Some(s) = v.as_str() {
+                let valid = s.len() >= 2
+                    && matches!(s.as_bytes()[s.len() - 1], b's' | b'm' | b'h' | b'd' | b'w')
+                    && s[..s.len() - 1].bytes().all(|b| b.is_ascii_digit());
+                if !valid {
+                    bail!("{set_rel}: setting {k:?} expects duration (e.g. \"30m\", \"2h\"), got {v}");
+                }
+                Ok(v.clone())
+            } else if v.is_number() {
+                Ok(v.clone())
+            } else {
+                bail!("{set_rel}: setting {k:?} expects type \"duration\", got {v}");
+            }
+        }
+        "enum" => {
+            let Some(s) = v.as_str() else {
+                bail!("{set_rel}: setting {k:?} expects enum string, got {v}");
+            };
+            if !enum_vals.is_empty() && !enum_vals.iter().any(|x| x == s) {
+                bail!("{set_rel}: setting {k:?} must be one of {enum_vals:?}, got {s:?}");
+            }
+            Ok(v.clone())
+        }
+        "list" | "array" => {
+            if v.is_array() {
+                Ok(v.clone())
+            } else if v.as_object().map(|m| m.is_empty()).unwrap_or(false) {
+                Ok(Value::Array(vec![]))
+            } else {
+                bail!("{set_rel}: setting {k:?} expects type \"list\", got {v}");
+            }
+        }
+        _ => Ok(v.clone()),
+    }
 }
 
 fn extract_method_meta(folder: &Path, main_file: &str) -> Result<MethodMeta> {
@@ -267,6 +331,7 @@ fn extract_method_meta(folder: &Path, main_file: &str) -> Result<MethodMeta> {
         commands: Map::new(),
         configs: BTreeMap::new(),
         setting_names: HashSet::new(),
+        setting_specs: BTreeMap::new(),
         setting_defaults: Map::new(),
         setting_durations: Vec::new(),
         expects: BTreeMap::new(),
@@ -291,6 +356,16 @@ fn extract_method_meta(folder: &Path, main_file: &str) -> Result<MethodMeta> {
                 if let Some(sname) = d["name"].as_str() {
                     meta.setting_names.insert(sname.to_string());
                     let body = &d["body"];
+                    if let Some(ty) = body.get("type").and_then(|v| v.as_str()) {
+                        let vals: Vec<String> = body
+                            .get("values")
+                            .and_then(|v| v.as_array())
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|x| x.as_str().map(String::from))
+                            .collect();
+                        meta.setting_specs.insert(sname.to_string(), (ty.to_string(), vals));
+                    }
                     if body.get("type").and_then(|v| v.as_str()) == Some("duration") {
                         meta.setting_durations.push(sname.to_string());
                     }
@@ -740,7 +815,12 @@ pub fn install_or_validate(project: &Path, write: bool) -> Result<Vec<String>> {
                 if !meta.setting_names.contains(k) {
                     bail!("{set_rel}: unknown setting {k:?} for {name}");
                 }
-                merged_settings.insert(k.clone(), v.clone());
+                let checked = if let Some((ty, vals)) = meta.setting_specs.get(k) {
+                    validate_setting_value(&set_rel, k, v, ty, vals)?
+                } else {
+                    v.clone()
+                };
+                merged_settings.insert(k.clone(), checked);
             }
             set_digest = Some(file_digest(&set_p)?);
         }

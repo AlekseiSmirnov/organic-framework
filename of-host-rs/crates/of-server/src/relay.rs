@@ -1328,18 +1328,48 @@ pub async fn run_relay(opts: RelayOpts) -> Result<()> {
                         if !events.is_empty() {
                             let db_p = db_path.clone();
                             let org_in = org_c.clone();
-                            let _ = tokio::task::spawn_blocking(move || {
+                            let cur_after = after;
+                            let store_res = tokio::task::spawn_blocking(move || -> std::result::Result<i64, (i64, String)> {
+                                let mut last_ok = cur_after;
                                 for e in &events {
-                                    let seq = e.get("seq").and_then(|v| v.as_i64()).unwrap_or(0);
+                                    let seq = e.get("seq").and_then(|v| v.as_i64()).unwrap_or(last_ok);
                                     if let Some(rec) = e.get("record") {
                                         let rref = format!("coord:{org_in}:{seq}");
-                                        let _ = insert_coord_event_into_of_db(&db_p, rec, &rref);
+                                        if let Err(err) = insert_coord_event_into_of_db(&db_p, rec, &rref) {
+                                            return Err((last_ok, err.to_string()));
+                                        }
+                                    }
+                                    if seq > last_ok {
+                                        last_ok = seq;
                                     }
                                 }
+                                Ok(last_ok)
                             })
                             .await;
-                        }
-                        if next != after {
+                            match store_res {
+                                Ok(Ok(last_ok)) => {
+                                    let target_cursor = next.max(last_ok);
+                                    if target_cursor != after {
+                                        after = target_cursor;
+                                        update_coord_cursor(&st_dir, &cur_lock, &key, after);
+                                    }
+                                }
+                                Ok(Err((last_ok, err_s))) => {
+                                    eprintln!("of-relay-rs: coord {org_c} store error (retained after={last_ok}): {err_s}");
+                                    if last_ok > after {
+                                        after = last_ok;
+                                        update_coord_cursor(&st_dir, &cur_lock, &key, after);
+                                    }
+                                    tokio::time::sleep(Duration::from_secs(5)).await;
+                                    continue;
+                                }
+                                Err(join_err) => {
+                                    eprintln!("of-relay-rs: coord {org_c} worker panicked: {join_err}");
+                                    tokio::time::sleep(Duration::from_secs(5)).await;
+                                    continue;
+                                }
+                            }
+                        } else if next != after {
                             after = next;
                             update_coord_cursor(&st_dir, &cur_lock, &key, after);
                         }
@@ -1413,42 +1443,73 @@ pub async fn run_relay(opts: RelayOpts) -> Result<()> {
                                 continue;
                             };
                             if target.kind == "human" {
-                                // Persist into local inbox table
+                                // Persist into local inbox table (explicit columns, v1 8-column schema with reply_to).
+                                // Acknowledge delivered ONLY after SQLite confirms the insert.
                                 let db_p = db_path.clone();
                                 let m_c = m.clone();
-                                let _ = tokio::task::spawn_blocking(move || {
-                                    if let Ok(conn) = Connection::open(&db_p) {
-                                        let _ = conn.execute_batch(
-                                            "CREATE TABLE IF NOT EXISTS inbox (msg_id TEXT PRIMARY KEY, received_at TEXT,
-                                              to_position TEXT, sender TEXT, authority TEXT, text TEXT, read_at TEXT);",
-                                        );
-                                        let _ = conn.execute(
-                                            "INSERT OR IGNORE INTO inbox VALUES (?1,?2,?3,?4,?5,?6,NULL)",
-                                            params![
-                                                m_c.get("msg_id").and_then(|v| v.as_str()).unwrap_or(""),
-                                                now_iso(),
-                                                m_c.get("to").and_then(|v| v.as_str()).unwrap_or(""),
-                                                m_c.get("from").and_then(|v| v.as_str()).unwrap_or(""),
-                                                m_c.get("authority").and_then(|v| v.as_str()).unwrap_or("none"),
-                                                m_c.get("text").and_then(|v| v.as_str()).unwrap_or(""),
-                                            ],
-                                        );
-                                    }
+                                let write_res = tokio::task::spawn_blocking(move || -> Result<()> {
+                                    let conn = Connection::open(&db_p)?;
+                                    conn.busy_timeout(Duration::from_secs(5))?;
+                                    conn.execute_batch(
+                                        "CREATE TABLE IF NOT EXISTS inbox (msg_id TEXT PRIMARY KEY, received_at TEXT,
+                                          to_position TEXT, sender TEXT, authority TEXT, text TEXT, reply_to TEXT, read_at TEXT);",
+                                    )?;
+                                    let _ = conn.execute("ALTER TABLE inbox ADD COLUMN reply_to TEXT", []);
+                                    conn.execute(
+                                        "INSERT OR IGNORE INTO inbox (msg_id, received_at, to_position, sender, authority, text, reply_to, read_at)
+                                         VALUES (?1,?2,?3,?4,?5,?6,?7,NULL)",
+                                        params![
+                                            m_c.get("msg_id").and_then(|v| v.as_str()).unwrap_or(""),
+                                            now_iso(),
+                                            m_c.get("to").and_then(|v| v.as_str()).unwrap_or(""),
+                                            m_c.get("from").and_then(|v| v.as_str()).unwrap_or(""),
+                                            m_c.get("authority").and_then(|v| v.as_str()).unwrap_or("none"),
+                                            m_c.get("text").and_then(|v| v.as_str()).unwrap_or(""),
+                                            m_c.get("reply_to").and_then(|v| v.as_str()),
+                                        ],
+                                    )?;
+                                    Ok(())
                                 })
                                 .await;
-                                seen_c.lock().unwrap().insert(mid.clone());
-                                let _ = append_line_0600(
-                                    &st_dir.join("relay-seen.jsonl"),
-                                    &json!({ "msg_id": mid, "at": now_iso(), "outcome": "inbox", "to": to }).to_string(),
-                                );
-                                let _ = client_c
-                                    .authed(
-                                        "POST",
-                                        &format!("/v1/messages/{mid}/ack"),
-                                        Some(&json!({ "status": "delivered", "reason": "inbox" })),
-                                        15,
-                                    )
-                                    .await;
+                                match write_res {
+                                    Ok(Ok(())) => {
+                                        seen_c.lock().unwrap().insert(mid.clone());
+                                        let _ = append_line_0600(
+                                            &st_dir.join("relay-seen.jsonl"),
+                                            &json!({ "msg_id": mid, "at": now_iso(), "outcome": "inbox", "to": to }).to_string(),
+                                        );
+                                        let _ = client_c
+                                            .authed(
+                                                "POST",
+                                                &format!("/v1/messages/{mid}/ack"),
+                                                Some(&json!({ "status": "delivered", "reason": "inbox" })),
+                                                15,
+                                            )
+                                            .await;
+                                    }
+                                    Ok(Err(e)) => {
+                                        eprintln!("of-relay-rs: inbox write failed for {mid}: {e}");
+                                        let _ = client_c
+                                            .authed(
+                                                "POST",
+                                                &format!("/v1/messages/{mid}/ack"),
+                                                Some(&json!({ "status": "deferred", "retry_after": 30, "reason": "inbox write failed" })),
+                                                15,
+                                            )
+                                            .await;
+                                    }
+                                    Err(e) => {
+                                        eprintln!("of-relay-rs: inbox task failed for {mid}: {e}");
+                                        let _ = client_c
+                                            .authed(
+                                                "POST",
+                                                &format!("/v1/messages/{mid}/ack"),
+                                                Some(&json!({ "status": "deferred", "retry_after": 30, "reason": "inbox worker error" })),
+                                                15,
+                                            )
+                                            .await;
+                                    }
+                                }
                                 continue;
                             }
                             by_to.entry(to).or_default().push(m);

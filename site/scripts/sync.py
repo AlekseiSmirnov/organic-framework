@@ -45,6 +45,7 @@ PAGES = [
     ]),
     ("How-to", [
         ("docs/onboarding.md", "onboarding", "Onboard an organization"),
+        ("docs/migrate-v1-to-v2.md", "migrate-v1-to-v2", "Migrate from v1 to v2"),
         ("docs/close.md", "close", "Close a finished position"),
         ("docs/remote-access.md", "remote-access", "Reach your view from a phone"),
         ("docs/environments.md", "environments", "Choose an environment"),
@@ -82,6 +83,7 @@ PAGES = [
         ("docs/capacity.md", "capacity", "Capacity"),
         ("docs/accounts.md", "accounts", "Accounts and the capacity package"),
         ("docs/access.md", "access", "Access through keepers"),
+        ("docs/doors.md", "doors", "Zero-secret Doors"),
         ("docs/support.md", "support", "Support for OF's users"),
         ("docs/getting-help.md", "getting-help", "How to reach OF"),
         ("docs/contours.md", "contours", "Contours: one organization per OS user"),

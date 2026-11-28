@@ -481,6 +481,80 @@ pub struct AskArgs {
     pub org: Option<String>,
 }
 
+fn run_before_file_extensions(org_root: &Path, ev: &Value) -> Result<()> {
+    let lock_path = org_root.join("Benchfile.lock");
+    if !lock_path.is_file() {
+        return Ok(());
+    }
+    let raw = fs::read_to_string(&lock_path)?;
+    let doc: Value = serde_json::from_str(&raw)?;
+    let pkgs = doc
+        .get("packages")
+        .and_then(|v| v.as_object())
+        .or_else(|| doc.as_object());
+    let Some(pkgs) = pkgs else {
+        return Ok(());
+    };
+    let mut exts: Vec<(String, String, String)> = Vec::new();
+    for (pkg_name, entry) in pkgs {
+        let Some(arr) = entry.get("extensions").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        for ext in arr {
+            let when = ext.get("when").and_then(|v| v.as_str()).unwrap_or("");
+            let target = ext.get("target").or_else(|| ext.get("module")).and_then(|v| v.as_str()).unwrap_or("");
+            if when == "before" && target == "file" {
+                if let Some(rel) = ext.get("file").and_then(|v| v.as_str()) {
+                    let fn_name = ext.get("function").and_then(|v| v.as_str()).unwrap_or("run");
+                    exts.push((pkg_name.clone(), rel.to_string(), fn_name.to_string()));
+                }
+            }
+        }
+    }
+    if exts.is_empty() {
+        return Ok(());
+    }
+    for (pkg_name, rel, fn_name) in exts {
+        let ext_path = org_root.join(&rel);
+        let src = fs::read_to_string(&ext_path)
+            .with_context(|| format!("reading filing extension {}", ext_path.display()))?;
+        let settings = pkgs
+            .get(&pkg_name)
+            .and_then(|e| e.pointer("/settings/values"))
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        let wrapper = format!(
+            "local ext = (function()\n{src}\nend)()\n\
+             return {{\n\
+               invoke = function(ev, settings)\n\
+                 if type(ext) == 'function' then return ext(ev, settings) end\n\
+                 if type(ext) == 'table' and type(ext[{fn_q}]) == 'function' then return ext[{fn_q}](ev, settings) end\n\
+                 return {{ ok = true }}\n\
+               end\n\
+             }}\n",
+            fn_q = serde_json::to_string(&fn_name)?
+        );
+        let out = of_lua_core::eval_call(
+            std::collections::BTreeMap::new(),
+            &wrapper,
+            "invoke",
+            &[ev.clone(), settings],
+        )?;
+        let denied = out.get("ok").and_then(|v| v.as_bool()) == Some(false)
+            || out.get("allow").and_then(|v| v.as_bool()) == Some(false)
+            || out.get("decision").and_then(|v| v.as_str()) == Some("deny");
+        if denied {
+            let reason = out
+                .get("reason")
+                .or_else(|| out.get("error"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("rejected by before \"file\" extension");
+            bail!("{reason}");
+        }
+    }
+    Ok(())
+}
+
 pub async fn cmd_ask(args: AskArgs) -> Result<()> {
     let config_dir = default_config_dir();
     let state_dir = default_state_dir();
@@ -566,6 +640,14 @@ pub async fn cmd_ask(args: AskArgs) -> Result<()> {
 
     let mut full_ev = ev;
     full_ev["of.payload"] = payload;
+
+    // Run any locked `before "file"` extension declared in the organization's Benchfile.lock
+    // before publishing the ask so organization filing rules are enforced identically in Rust.
+    if let Some(ref op) = org.path {
+        if let Err(reason) = run_before_file_extensions(&expand_home(op), &full_ev) {
+            bail!("ask rejected by filing extension: {reason}");
+        }
+    }
 
     let (st, resp) = client.post_batch_events(&org.name, &[full_ev]).await?;
     let rejected_n = resp

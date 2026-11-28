@@ -238,54 +238,76 @@ fn now_epoch() -> f64 {
         .as_secs_f64()
 }
 
-fn collect_asks(state_dir: &Path) -> Value {
+fn collect_asks(state_dir: &Path, org: &str) -> Value {
     let Some(conn) = open_ro(&state_dir.join("of.db")) else {
         return json!({ "open": [], "groups": [] });
     };
     let mut open = Vec::new();
+    let mut org_ask_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
     if let Ok(mut stmt) = conn.prepare(
         "SELECT event_id, ts, COALESCE(org,''), COALESCE(position,''), COALESCE(kind,''), \
          COALESCE(state,''), COALESCE(to_,''), COALESCE(text,''), \
          COALESCE(json_extract(ask, '$.ref'), substr(event_id, -8)), \
          COALESCE(json_extract(ask, '$.options'), '[]') \
-         FROM view_asks WHERE state IN ('open','escalated','claimed') ORDER BY ts ASC LIMIT 200",
+         FROM view_asks WHERE state IN ('open','escalated','claimed') AND COALESCE(org,'') = ?1 \
+         ORDER BY ts ASC LIMIT 200",
     ) {
-        if let Ok(iter) = stmt.query_map([], |r| {
+        if let Ok(iter) = stmt.query_map(rusqlite::params![org], |r| {
+            let eid: String = r.get(0)?;
             let opts_s: String = r.get(9)?;
             let opts: Value = serde_json::from_str(&opts_s).unwrap_or_else(|_| json!([]));
-            Ok(json!({
-                "event_id": r.get::<_, String>(0)?,
-                "ts": r.get::<_, String>(1)?,
-                "org": r.get::<_, String>(2)?,
-                "position": r.get::<_, String>(3)?,
-                "kind": r.get::<_, String>(4)?,
-                "state": r.get::<_, String>(5)?,
-                "to": r.get::<_, String>(6)?,
-                "text": r.get::<_, String>(7)?,
-                "ref": r.get::<_, String>(8)?,
-                "options": opts,
-            }))
+            Ok((
+                eid.clone(),
+                json!({
+                    "event_id": eid,
+                    "ts": r.get::<_, String>(1)?,
+                    "org": r.get::<_, String>(2)?,
+                    "position": r.get::<_, String>(3)?,
+                    "kind": r.get::<_, String>(4)?,
+                    "state": r.get::<_, String>(5)?,
+                    "to": r.get::<_, String>(6)?,
+                    "text": r.get::<_, String>(7)?,
+                    "ref": r.get::<_, String>(8)?,
+                    "options": opts,
+                }),
+            ))
         }) {
-            open = iter.flatten().collect();
+            for (eid, card) in iter.flatten() {
+                org_ask_ids.insert(eid);
+                open.push(card);
+            }
         }
     }
     let mut groups = Vec::new();
-    if let Ok(mut stmt) = conn.prepare(
-        "SELECT n, since, kind, text, who, ask_ids FROM view_ask_groups ORDER BY n LIMIT 100",
-    ) {
-        if let Ok(iter) = stmt.query_map([], |r| {
-            let who_s: String = r.get(4)?;
-            let ids_s: String = r.get(5)?;
-            Ok(json!({
-                "n": r.get::<_, i64>(0)?,
-                "since": r.get::<_, String>(1)?,
-                "kind": r.get::<_, String>(2)?,
-                "text": r.get::<_, String>(3)?,
-                "who": serde_json::from_str::<Value>(&who_s).unwrap_or_else(|_| json!([])),
-                "ask_ids": serde_json::from_str::<Value>(&ids_s).unwrap_or_else(|_| json!([])),
-            }))
-        }) {
-            groups = iter.flatten().collect();
+    if !org_ask_ids.is_empty() {
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT n, since, kind, text, who, ask_ids FROM view_ask_groups ORDER BY n LIMIT 100",
+        ) {
+            if let Ok(iter) = stmt.query_map([], |r| {
+                let who_s: String = r.get(4)?;
+                let ids_s: String = r.get(5)?;
+                let ids_val = serde_json::from_str::<Value>(&ids_s).unwrap_or_else(|_| json!([]));
+                let scoped_ids: Vec<Value> = ids_val
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|id| id.as_str().map(|s| org_ask_ids.contains(s)).unwrap_or(false))
+                    .cloned()
+                    .collect();
+                if scoped_ids.is_empty() {
+                    return Ok(None);
+                }
+                Ok(Some(json!({
+                    "n": r.get::<_, i64>(0)?,
+                    "since": r.get::<_, String>(1)?,
+                    "kind": r.get::<_, String>(2)?,
+                    "text": r.get::<_, String>(3)?,
+                    "who": serde_json::from_str::<Value>(&who_s).unwrap_or_else(|_| json!([])),
+                    "ask_ids": scoped_ids,
+                })))
+            }) {
+                groups = iter.flatten().flatten().collect();
+            }
         }
     }
     json!({ "open": open, "groups": groups })
@@ -466,7 +488,7 @@ pub async fn api_overview(
     let doors = st.active_doors.clone();
     let stores = Arc::clone(&st.stores);
     let body = tokio::task::spawn_blocking(move || {
-        let asks = collect_asks(&sd);
+        let asks = collect_asks(&sd, &org);
         let who = collect_who(&proj, &org, &sd);
         let health = collect_health(&sd);
         let recent_events = stores.causal_timeline(&org, 40).unwrap_or_default();
@@ -493,7 +515,8 @@ pub async fn api_asks(
         return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })));
     }
     let sd = state_dir_of(&st);
-    let body = tokio::task::spawn_blocking(move || collect_asks(&sd))
+    let org = st.org.clone();
+    let body = tokio::task::spawn_blocking(move || collect_asks(&sd, &org))
         .await
         .unwrap_or_else(|e| json!({ "error": e.to_string() }));
     (StatusCode::OK, Json(body))

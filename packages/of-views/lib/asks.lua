@@ -63,7 +63,9 @@ end
 local function tokens(text)
   local set = {}
   local count = 0
-  for w in string.lower(tostring(text or "")):gmatch("[a-z0-9_]+") do
+  -- Split on whitespace and ASCII punctuation so UTF-8/non-ASCII words stay intact
+  local lower = string.lower(tostring(text or ""))
+  for w in lower:gmatch("[^%s%p]+") do
     if #w >= 2 and not set[w] then
       set[w] = true
       count = count + 1
@@ -73,15 +75,20 @@ local function tokens(text)
 end
 
 local function jaccard(a_set, a_cnt, b_set, b_cnt)
-  if a_cnt == 0 and b_cnt == 0 then return 1.0 end
   if a_cnt == 0 or b_cnt == 0 then return 0.0 end
   local inter = 0
   for k in pairs(a_set) do
     if b_set[k] then inter = inter + 1 end
   end
+  if inter == 0 then return 0.0 end
   local union = a_cnt + b_cnt - inter
   if union <= 0 then return 0.0 end
   return inter / union
+end
+
+local function older_version(answered_ver, ask)
+  if type(answered_ver) ~= "number" then return false end
+  return answered_ver < (ask.version or 1)
 end
 
 local function suffix_refs(asks)
@@ -161,18 +168,24 @@ function M.project_and_group(events)
             close_ask(prev, "superseded", r.event_id, r.ts, name)
           end
         end
+        local is_task = (pl.task ~= nil and pl.task ~= false and pl.task ~= "")
         local a = {
           event_id = r.event_id,
           ts = r.ts,
           org = r.org,
           session_id = sid,
           position = r.position or pl.from_position,
-          kind = kind,
+          kind = is_task and "task" or kind,
+          task = is_task,
+          steps = is_task and tostring(pl.steps or pl.task or "") or nil,
+          command = is_task and pl.command or nil,
+          claimed_at = nil,
+          claim = nil,
           text = extract_text(pl),
           options = extract_options(pl),
           state = init_state,
           to = bare_to(pl.to, r.org),
-          blocking = pl.blocking == true,
+          blocking = (not is_task) and (pl.blocking == true),
           ref = pl.ref,
           ref_plain = pl.ref,
           version = 1,
@@ -194,11 +207,16 @@ function M.project_and_group(events)
       end
     elseif name == "of.ask_amended" then
       local a = pl.ask_id and by_id[pl.ask_id] or nil
-      if a and a.state == "open" then
-        if type(pl.text) == "string" then a.text = pl.text end
-        if type(pl.options) == "table" then a.options = pl.options end
-        if pl.blocking ~= nil then a.blocking = pl.blocking == true end
-        a.version = (a.version or 1) + 1
+      if a and a.state == "open" and not a.claimed_at then
+        local new_v = tonumber(pl.version) or ((a.version or 1) + 1)
+        if new_v > (a.version or 1) then
+          if type(pl.text) == "string" then a.text = pl.text end
+          if type(pl.options) == "table" then a.options = pl.options end
+          if pl.blocking ~= nil and not a.task then a.blocking = pl.blocking == true end
+          if a.task and type(pl.task) == "string" then a.steps = pl.task end
+          if a.task and pl.command ~= nil then a.command = pl.command end
+          a.version = new_v
+        end
       end
     elseif name == "of.agent_question_judged" then
       local a = pl.ask_id and by_id[pl.ask_id] or nil
@@ -218,14 +236,44 @@ function M.project_and_group(events)
         ids = { pl.ask_id }
       end
       local st = (pl.verdict == "not_a_question") and "not_a_question" or "answered"
+      local ans_ver = tonumber(pl.version)
       for _, aid in ipairs(ids) do
-        close_ask(by_id[aid], st, r.event_id, r.ts, name)
+        local a = by_id[aid]
+        if a and not older_version(ans_ver, a) then
+          if a.task and a.state == "open" and st ~= "not_a_question" then
+            -- Task cards remain open as claimed until the asker verifies completion (done_task)
+            a.claimed_at = r.ts
+            a.claim = tostring(pl.answer or "done"):sub(1, 200)
+          else
+            close_ask(a, st, r.event_id, r.ts, name)
+          end
+        end
       end
     elseif name == "of.decision_accepted" and pl.kind == "answer" then
-      local aid = parse_stream(pl.stream)
-      if aid and by_id[aid] then
+      local aid, stream_ver = parse_stream(pl.stream)
+      local a = aid and by_id[aid] or nil
+      if a and not older_version(stream_ver or tonumber(pl.version), a) then
         local st = (pl.verdict == "not_a_question") and "not_a_question" or "answered"
-        close_ask(by_id[aid], st, r.event_id, r.ts, name)
+        if a.task and a.state == "open" and st ~= "not_a_question" then
+          a.claimed_at = r.ts
+          a.claim = tostring(pl.answer or "done"):sub(1, 200)
+        else
+          close_ask(a, st, r.event_id, r.ts, name)
+        end
+      end
+    elseif name == "of.state_declared" and (pl.done_task or pl.reopen_task) then
+      local tid = tostring(pl.done_task or pl.reopen_task or "")
+      for _, a in ipairs(asks) do
+        if a.task and a.state == "open" and (a.event_id == tid or a.ref == tid or a.ref_plain == tid or a.event_id:sub(-#tid) == tid) then
+          if pl.done_task then
+            close_ask(a, "answered", r.event_id, r.ts, name)
+          else
+            a.claimed_at = nil
+            a.claim = nil
+            a.reopened = tostring(pl.note or ""):sub(1, 300)
+            a.reopened_at = r.ts
+          end
+        end
       end
     elseif name == "of.ask_withdrawn" then
       local aid = pl.ask_id or pl.event_id
