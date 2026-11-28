@@ -29,6 +29,14 @@ OF v2 does **not** require a flag-day rewrite or closing your running sessions:
 
 Keep v1 untouched at its existing path (for example `~/organic-framework`). Install v2 side-by-side (for example under `~/of-v2/`):
 
+**Quick install (prebuilt release tarball with SHA-256 verification):**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/organic-framework/organic-framework/main/scripts/install-v2.sh | sh
+```
+
+Or install manually from a build host / release tarball:
+
 1. **Install the Rust host binaries** (`of-rs`, `of-hook`, `of-server`) into `~/of-v2/bin/` and symlink into `~/.local/bin/`:
    - Build `of-host-rs` (`cargo build --release --workspace`) on a **remote build host or CI** (never run heavy `cargo` builds on a laptop), or unpack a release tarball for your OS/architecture. Note that Cargo outputs `target/release/of-hook` (symlinked as `~/.local/bin/of-hook-rs` below).
    - Verify the **Rust Purity Audit** on any custom build (must return `0` matches — Rust carries zero org, package, tool, or harness names):
@@ -356,4 +364,31 @@ Verify zero resident Python daemons remain:
 ps -u "$USER" -o pid,rss,cmd | grep -E "of-rs|bin/of" | grep -v grep
 grep -rn "python3" ~/.config/systemd/user/of-*.service || echo "0 active Python systemd services"
 ```
+
+---
+
+## Step 9: Native v2 Bootstrap, Enrollment & Session Lifecycle (`of-rs init`, `enroll`, `spawn`, `carry`)
+
+Once `of-rs` is installed, day-1 bootstrap and day-2 session lifecycle require zero Python scripts and zero manual dual-writes:
+
+- **Bootstrap a new org (or convert an existing v1 `registry/positions.yaml` in one shot):**
+  ```bash
+  of-rs init --project ~/acme/org --org acme --packages-dir ~/of-v2/packages --apply --register
+  of-rs bench check --project ~/acme/org   # ok
+  ```
+- **Enroll a second machine against an existing coordination server (generates `0600` Ed25519 key + `ship.yaml` + live auth check):**
+  ```bash
+  of-rs enroll --server https://coord.example.com --org acme
+  ```
+- **Spawn or carry a position across seats/runtimes (updates `config/organization.lua`, writes `0600` harness profile, keeps legacy `registry/positions.yaml` synced if present, and re-locks `Benchfile.lock` atomically):**
+  ```bash
+  # Preview first:
+  of-rs spawn --project ~/acme/org --position acme_org --runtime codex --cwd ~/acme/org --dry-run
+
+  # Apply & re-lock atomically (add --exec to launch immediately):
+  of-rs carry --project ~/acme/org --position acme_org --runtime codex --account seat2 --session <id> --cwd ~/acme/org --apply
+
+  # Print the exact copy-pasteable resume command:
+  of-rs resume-command --project ~/acme/org --position acme_org
+  ```
 

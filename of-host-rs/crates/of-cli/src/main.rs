@@ -41,10 +41,120 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Primary verb 1: check organization bootstrap readiness (dispatched via `command "init"`)
+    /// Primary verb 1: check organization bootstrap readiness or scaffold a new v2 org (`--apply`)
     Init {
         #[arg(long, default_value = ".")]
         project: PathBuf,
+        #[arg(long)]
+        org: Option<String>,
+        #[arg(long)]
+        packages_dir: Option<PathBuf>,
+        #[arg(long = "from-yaml")]
+        from_yaml: Option<PathBuf>,
+        #[arg(long)]
+        apply: bool,
+        #[arg(long)]
+        register: bool,
+        #[arg(long)]
+        force: bool,
+    },
+    /// Enroll this machine with a coordination server (Ed25519 identity + ship.yaml + auth check)
+    Enroll {
+        #[arg(long)]
+        server: String,
+        #[arg(long)]
+        org: Option<String>,
+        #[arg(long, default_value = "default")]
+        tenant: String,
+        #[arg(long)]
+        config_dir: Option<PathBuf>,
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+        #[arg(long)]
+        no_verify: bool,
+    },
+    /// Plan or apply a position spawn via locked Bench adapter packages (updates org config + lock)
+    Spawn {
+        #[arg(long, default_value = ".")]
+        project: PathBuf,
+        #[arg(long)]
+        position: String,
+        #[arg(long)]
+        runtime: Option<String>,
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long)]
+        account: Option<String>,
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+        #[arg(long)]
+        pane: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        terminal: Option<String>,
+        #[arg(long)]
+        terminal_bin: Option<String>,
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+        #[arg(long)]
+        apply: bool,
+        #[arg(long)]
+        exec: bool,
+        #[arg(long = "dry-run")]
+        dry_run: bool,
+    },
+    /// Plan or carry a position session across seats/runtimes (atomic org config + profile + re-lock)
+    Carry {
+        #[arg(long, default_value = ".")]
+        project: PathBuf,
+        #[arg(long)]
+        position: String,
+        #[arg(long)]
+        runtime: Option<String>,
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long)]
+        account: Option<String>,
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+        #[arg(long)]
+        pane: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        terminal: Option<String>,
+        #[arg(long)]
+        terminal_bin: Option<String>,
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+        #[arg(long)]
+        apply: bool,
+        #[arg(long)]
+        exec: bool,
+        #[arg(long = "dry-run")]
+        dry_run: bool,
+    },
+    /// Render the shell command to resume a position's session from locked config/organization.lua
+    ResumeCommand {
+        #[arg(long, default_value = ".")]
+        project: PathBuf,
+        #[arg(long)]
+        position: String,
+        #[arg(long)]
+        runtime: Option<String>,
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long)]
+        account: Option<String>,
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
     },
     /// Primary verb 2: start the single-process org supervisor (SQLite + HTTP + hook door + causal timeline)
     Up {
@@ -411,7 +521,40 @@ fn exec_sibling(name: &str, args: &[String]) -> Result<()> {
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
-        Cmd::Init { project } => {
+        Cmd::Init {
+            project,
+            org,
+            packages_dir,
+            from_yaml,
+            apply,
+            register,
+            force,
+        } => {
+            if apply || packages_dir.is_some() {
+                let pkg_dir = packages_dir.ok_or_else(|| {
+                    anyhow!("`of-rs init --apply` requires `--packages-dir <path>`")
+                })?;
+                let org_name = org.unwrap_or_else(|| {
+                    project
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("org")
+                        .to_string()
+                });
+                let out = of_server::lifecycle::run_init_scaffold(
+                    of_server::lifecycle::InitScaffoldOpts {
+                        project,
+                        org: org_name,
+                        packages_dir: pkg_dir,
+                        from_yaml,
+                        register,
+                        force,
+                        config_dir: None,
+                    },
+                )?;
+                println!("{}", serde_json::to_string_pretty(&out)?);
+                return Ok(());
+            }
             let lock = match read_lock(&project) {
                 Ok(l) => l,
                 Err(_) => {
@@ -488,6 +631,132 @@ async fn main() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&out)?);
             if out.get("ready").and_then(|v| v.as_bool()) != Some(true) {
                 std::process::exit(1);
+            }
+        }
+        Cmd::Enroll {
+            server,
+            org,
+            tenant,
+            config_dir,
+            state_dir,
+            no_verify,
+        } => {
+            let out = of_server::lifecycle::run_enroll(of_server::lifecycle::EnrollOpts {
+                server_url: server,
+                org,
+                tenant,
+                config_dir,
+                state_dir,
+                verify: !no_verify,
+            })
+            .await?;
+            println!("{}", serde_json::to_string_pretty(&out)?);
+            if out.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+                std::process::exit(1);
+            }
+        }
+        Cmd::Spawn {
+            project,
+            position,
+            runtime,
+            session,
+            account,
+            cwd,
+            pane,
+            model,
+            terminal,
+            terminal_bin,
+            state_dir,
+            apply,
+            exec,
+            dry_run,
+        } => {
+            let out = of_server::lifecycle::run_lifecycle(of_server::lifecycle::LifecycleOpts {
+                mode: of_server::lifecycle::LifecycleMode::Spawn,
+                project,
+                position,
+                runtime,
+                session,
+                account,
+                cwd,
+                pane,
+                model,
+                terminal,
+                terminal_bin,
+                state_dir,
+                apply: apply && !dry_run,
+                exec: exec && !dry_run,
+                json_out: true,
+            })?;
+            println!("{}", serde_json::to_string_pretty(&out)?);
+        }
+        Cmd::Carry {
+            project,
+            position,
+            runtime,
+            session,
+            account,
+            cwd,
+            pane,
+            model,
+            terminal,
+            terminal_bin,
+            state_dir,
+            apply,
+            exec,
+            dry_run,
+        } => {
+            let out = of_server::lifecycle::run_lifecycle(of_server::lifecycle::LifecycleOpts {
+                mode: of_server::lifecycle::LifecycleMode::Carry,
+                project,
+                position,
+                runtime,
+                session,
+                account,
+                cwd,
+                pane,
+                model,
+                terminal,
+                terminal_bin,
+                state_dir,
+                apply: apply && !dry_run,
+                exec: exec && !dry_run,
+                json_out: true,
+            })?;
+            println!("{}", serde_json::to_string_pretty(&out)?);
+        }
+        Cmd::ResumeCommand {
+            project,
+            position,
+            runtime,
+            session,
+            account,
+            cwd,
+            model,
+            state_dir,
+            json: json_out,
+        } => {
+            let out = of_server::lifecycle::run_lifecycle(of_server::lifecycle::LifecycleOpts {
+                mode: of_server::lifecycle::LifecycleMode::Resume,
+                project,
+                position,
+                runtime,
+                session,
+                account,
+                cwd,
+                pane: None,
+                model,
+                terminal: None,
+                terminal_bin: None,
+                state_dir,
+                apply: false,
+                exec: false,
+                json_out,
+            })?;
+            if json_out {
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            } else if let Some(cmd) = out.get("launch_shell").and_then(|v| v.as_str()) {
+                println!("{cmd}");
             }
         }
         Cmd::Up { project, state_dir, bind, socket, org } => {
