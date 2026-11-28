@@ -985,20 +985,55 @@ TAKEN_KEEP_S = 14 * 86400
 NEW_SINCE_LISTING = "new since your last listing: shown here, not taken"
 
 
+def _sandbox_state_dir():
+    import tempfile
+    d = os.path.join(tempfile.gettempdir(), f"of-state-{os.getuid()}")
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    return d
+
+
 def _shown_path():
     return os.path.join(of_events.STATE_DIR, "relay-shown.json")
+
+
+def _shown_fallback_path():
+    import tempfile
+    try:
+        return os.path.join(tempfile.gettempdir(), f"of-state-{os.getuid()}", "relay-shown.json")
+    except OSError:
+        return None
 
 
 def _taken_path():
     return os.path.join(of_events.STATE_DIR, "relay-taken.jsonl")
 
 
-def _shown_load():
+def _taken_fallback_path():
+    import tempfile
     try:
-        with _read_own(_shown_path()) as fh:
-            return json.load(fh) or {}
-    except (OSError, ValueError):
-        return {}
+        return os.path.join(tempfile.gettempdir(), f"of-state-{os.getuid()}", "relay-taken.jsonl")
+    except OSError:
+        return None
+
+
+def _shown_load():
+    merged = {}
+    for p in (_shown_path(), _shown_fallback_path()):
+        if not p:
+            continue
+        try:
+            with _read_own(p) as fh:
+                doc = json.load(fh) or {}
+            if isinstance(doc, dict):
+                for k, slot in doc.items():
+                    if isinstance(slot, dict):
+                        cur = merged.setdefault(k, {})
+                        for mid, ts in slot.items():
+                            if mid not in cur or ts > cur[mid]:
+                                cur[mid] = ts
+        except (OSError, ValueError):
+            continue
+    return merged
 
 
 def mark_shown(key, session, msg_ids, now=None):
@@ -1012,10 +1047,16 @@ def mark_shown(key, session, msg_ids, now=None):
         data[k] = {i: t for i, t in data[k].items() if now - t < SHOWN_KEEP_S}
         if not data[k]:
             del data[k]
-    tmp = _shown_path() + _tmp_suffix()
-    with open(_open_new(tmp), "w") as fh:
-        json.dump(data, fh)
-    os.replace(tmp, _shown_path())
+    for target in (_shown_path(), None):
+        try:
+            p = target if target is not None else os.path.join(_sandbox_state_dir(), "relay-shown.json")
+            tmp = p + _tmp_suffix()
+            with open(_open_new(tmp), "w") as fh:
+                json.dump(data, fh)
+            os.replace(tmp, p)
+            return
+        except OSError:
+            continue
 
 
 def shown(key, session):
@@ -1036,26 +1077,42 @@ def keep_taken(key, session, m, now=None):
     now = now or time.time()
     rec = {"taken_at": now, "to": key, "session": session,
            "message": {k: v for k, v in m.items() if not k.startswith("_")}}
-    path = _taken_path()
-    with open(_open_own(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND), "a") as fh:
-        fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    line = json.dumps(rec, ensure_ascii=False) + "\n"
+    for target in (_taken_path(), None):
+        try:
+            p = target if target is not None else os.path.join(_sandbox_state_dir(), "relay-taken.jsonl")
+            with open(_open_own(p, os.O_WRONLY | os.O_CREAT | os.O_APPEND), "a") as fh:
+                fh.write(line)
+            return
+        except OSError:
+            continue
 
 
 def taken_messages(key, since_s=TAKEN_KEEP_S, now=None):
     """[(taken_at, message)] taken here for `key` in the last `since_s` seconds, oldest first."""
     now = now or time.time()
     out = []
-    try:
-        with _read_own(_taken_path()) as fh:
-            for line in fh:
-                try:
-                    r = json.loads(line)
-                except ValueError:
-                    continue
-                if r.get("to") == key and now - float(r.get("taken_at") or 0) < since_s:
-                    out.append((r["taken_at"], r["message"]))
-    except OSError:
-        pass
+    seen_ids = set()
+    for p in (_taken_path(), _taken_fallback_path()):
+        if not p:
+            continue
+        try:
+            with _read_own(p) as fh:
+                for line in fh:
+                    try:
+                        r = json.loads(line)
+                    except ValueError:
+                        continue
+                    if r.get("to") == key and now - float(r.get("taken_at") or 0) < since_s:
+                        mid = (r.get("message") or {}).get("msg_id")
+                        if mid and mid in seen_ids:
+                            continue
+                        if mid:
+                            seen_ids.add(mid)
+                        out.append((r["taken_at"], r["message"]))
+        except OSError:
+            continue
+    out.sort(key=lambda x: x[0])
     return out
 
 
@@ -1334,9 +1391,15 @@ def pull_coord(client, url, org, conn, cursor, me, wait=0):
     n = 0
     for e in r.get("events") or []:
         rec = e.get("record")
-        if e.get("host_id") != me and isinstance(rec, dict) and rec.get("of.event.id"):
-            of_store.add_event(conn, rec, raw_ref=f"{of_coord.RAW_REF}{org}:{e.get('seq')}")
-            n += 1
+        if not (isinstance(rec, dict) and rec.get("of.event.id")):
+            continue
+        # Ingest events from other machines AND any event from this machine that is not yet in
+        # local of.db (e.g. events shipped directly to of-server from a read-only-home sandbox).
+        if e.get("host_id") == me:
+            if conn.execute("SELECT 1 FROM event WHERE event_id = ?", (rec["of.event.id"],)).fetchone():
+                continue
+        of_store.add_event(conn, rec, raw_ref=f"{of_coord.RAW_REF}{org}:{e.get('seq')}")
+        n += 1
     cursor[key] = int(r.get("next") or after)
     return n
 

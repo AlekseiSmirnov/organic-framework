@@ -149,8 +149,13 @@ def model_cwd():
     import shutil
     import tempfile
     base = os.path.join(os.path.expanduser("~"), ".cache", "of")
-    os.makedirs(base, mode=0o700, exist_ok=True)
-    _MODEL_CWD = tempfile.mkdtemp(prefix="model-cwd-", dir=base)
+    try:
+        os.makedirs(base, mode=0o700, exist_ok=True)
+        _MODEL_CWD = tempfile.mkdtemp(prefix="model-cwd-", dir=base)
+    except OSError:
+        # Sandboxed sessions (e.g. Codex workspace-write on Linux) mount $HOME read-only (EROFS)
+        # while keeping $TMPDIR / /tmp writable. mkdtemp creates an empty 0700 directory.
+        _MODEL_CWD = tempfile.mkdtemp(prefix="of-model-cwd-")
     atexit.register(shutil.rmtree, _MODEL_CWD, True)
     return _MODEL_CWD
 
@@ -354,9 +359,12 @@ CARD_REFS_LATER = False  # set by the listener, whose processors file asks insid
 
 def _local_highest(prefix):
     try:
-        return _with_refs(lambda c: int(c.get(prefix) or 0))
-    except OSError:
-        return 0
+        counters = json.loads(read_own(_refs_path()))
+        if isinstance(counters, dict):
+            return int(counters.get(prefix) or 0)
+    except (OSError, ValueError):
+        pass
+    return 0
 
 
 def card_ref(org, event_id, timeout=CARD_REF_TIMEOUT_S, client=None):
@@ -446,9 +454,45 @@ def _conn():
     return _CONN[key]
 
 
+def _append_via_server(rec, raw_ref=None):
+    """Fallback for read-only-home sandboxes (e.g. Codex workspace-write on Linux): when local
+    `of.db` and `spool/` are read-only (EROFS), ship the event directly to `of-server` via its
+    Unix socket (`POST /v1/batches`). The machine's own relay (`pull_coord`) then ingests it
+    into local `of.db` outside the sandbox."""
+    try:
+        import of_client
+        import of_ship
+        cfg = of_ship.config()
+        org = rec.get("of.org") or os.environ.get("OF_ORG") or ""
+        servers = of_ship.org_servers(cfg)
+        url = servers.get(org) or cfg["server_url"]
+        data = {
+            "tenant_id": cfg["tenant"],
+            "host_id": rec.get("host.id") or machine_id(),
+            "event_id": rec["of.event.id"],
+            "org": org,
+            "org_id": org,
+            "ts": rec["timestamp"],
+            "name": rec["event.name"],
+            "session_id": rec.get("gen_ai.conversation.id") or "",
+            "position": rec.get("gen_ai.agent.name") or "",
+            "source": rec.get("of.source") or "of",
+            "harness_name": rec.get("of.harness.name") or "",
+            "harness_version": rec.get("of.harness.version") or "",
+            "model": rec.get("gen_ai.request.model") or "",
+            "payload": json.dumps(rec.get("of.payload") or {}, ensure_ascii=False),
+            "raw_ref": raw_ref or "",
+            "record": json.dumps(rec, ensure_ascii=False),
+        }
+        receipt = of_client.Client(url).send_batch([{"type": "event", "data": data}])
+        return int((receipt or {}).get("accepted") or 0) > 0
+    except Exception:
+        return False
+
+
 def append(rec, raw_ref=None):
-    """Write one record to the local store (of.db); if it is busy or broken, spool it to disk
-    for the ingest worker. Never raises."""
+    """Write one record to the local store (of.db); if it is busy or read-only, spool to disk,
+    else ship directly to `of-server` over its Unix socket. Never raises."""
     try:
         import of_store
         of_store.add_event(_conn(), rec, raw_ref)
@@ -461,6 +505,8 @@ def append(rec, raw_ref=None):
         return True
     except Exception:
         ok = append_jsonl(rec)
+        if not ok:
+            ok = _append_via_server(rec, raw_ref=raw_ref)
         if not ok:  # nowhere to write: say so where the owner looks, instead of losing it silently
             try:
                 append_own(os.path.join(_state_dir(), "hook-errors.log"),

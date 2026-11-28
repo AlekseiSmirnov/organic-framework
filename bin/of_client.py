@@ -474,20 +474,40 @@ class Client:
                              i + 1)
 
     def token(self, refresh=False):
+        import tempfile
+        fb_dir = fb_path = None
         try:
-            with open(self.token_path) as fh:
-                t = json.load(fh)
-            if not refresh and t["expires"] - time.time() > 60:
-                return t["token"]
-        except Exception:
+            fb_dir = os.path.join(tempfile.gettempdir(), f"of-state-{os.getuid()}")
+            fb_path = os.path.join(fb_dir, os.path.basename(self.token_path))
+        except OSError:
             pass
+        if not refresh:
+            for p in (self.token_path, fb_path):
+                if not p:
+                    continue
+                try:
+                    with open(p) as fh:
+                        t = json.load(fh)
+                    if t["expires"] - time.time() > 60:
+                        return t["token"]
+                except Exception:
+                    continue
         ensure_key(self.key_path)
         _, ch = self._request("POST", "/v1/auth/challenge", {"machine_id": self.machine_id})
         sig = sign(ch["nonce"].encode(), self.key_path)
         _, tok = self._request("POST", "/v1/auth/token", {"machine_id": self.machine_id, "nonce": ch["nonce"],
                                                           "signature": sig})
-        with open(os.open(self.token_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as fh:
-            json.dump(tok, fh)
+        for p in (self.token_path, fb_path):
+            if not p:
+                continue
+            try:
+                if p == fb_path and fb_dir:
+                    os.makedirs(fb_dir, mode=0o700, exist_ok=True)
+                with open(os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as fh:
+                    json.dump(tok, fh)
+                break
+            except OSError:
+                continue
         return tok["token"]
 
     def _authed(self, method, path, **kw):

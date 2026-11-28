@@ -172,10 +172,13 @@ def load_attention(now=None, max_age=ATTENTION_MAX_AGE_S):
 
 
 def save_memory(m):
-    tmp = f"{_mem_path()}.{os.getpid()}.tmp"
-    with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as fh:
-        json.dump(m, fh)
-    os.replace(tmp, _mem_path())
+    try:
+        tmp = f"{_mem_path()}.{os.getpid()}.tmp"
+        with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as fh:
+            json.dump(m, fh)
+        os.replace(tmp, _mem_path())
+    except OSError:
+        pass
 
 
 def track_idle(mem, agents, now):
@@ -213,10 +216,14 @@ def notify(title, body, sound="request"):
 
 
 def queue_notice(text):
-    """`of ask` queues; flush_notices sends at most one batch a minute."""
+    """`of ask` queues; flush_notices sends at most one batch a minute. Best-effort inside
+    read-only-home sandboxes (`EROFS`), where `of-listen` outside the sandbox still notifies."""
     path = os.path.join(of_events.STATE_DIR, "notify-queue.jsonl")
-    with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), "a") as fh:
-        fh.write(json.dumps({"ts": time.time(), "text": text}, ensure_ascii=False) + "\n")
+    try:
+        with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), "a") as fh:
+            fh.write(json.dumps({"ts": time.time(), "text": text}, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
 
 
 def flush_notices(mem, now, force=False, send=notify):
@@ -224,10 +231,13 @@ def flush_notices(mem, now, force=False, send=notify):
     if not os.path.exists(path) or (not force and now - mem.get("last_notify", 0) < NOTIFY_EVERY_S):
         return 0
     work = f"{path}.{os.getpid()}"
-    os.replace(path, work)
-    with open(work) as fh:
-        items = [json.loads(line)["text"] for line in fh if line.strip()]
-    os.remove(work)
+    try:
+        os.replace(path, work)
+        with open(work) as fh:
+            items = [json.loads(line)["text"] for line in fh if line.strip()]
+        os.remove(work)
+    except OSError:
+        return 0
     if items:
         send(f"{len(items)} new question(s) for you" if len(items) > 1 else "A question for you",
              " · ".join(items[:4]) + (" …" if len(items) > 4 else "") + "  (of asks)")

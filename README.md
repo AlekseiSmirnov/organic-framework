@@ -4,7 +4,7 @@
   <img alt="Organic Framework, set in grass bent by the wind. Grow an organization of people and agents. The state-of-the-art way to build, run and reshape a company, with the human experience at its heart." src=".github/readme/header-light.jpg" width="100%">
 </picture>
 
-**[Install with your agent](#install-it-with-your-agent)** &nbsp;·&nbsp; [Quickstart by hand](#quickstart-profile-1-one-machine) &nbsp;·&nbsp; [What works today](FEATURES.md) &nbsp;·&nbsp; [Guide](docs/guide.md) &nbsp;·&nbsp; [Changelog](CHANGELOG.md) &nbsp;·&nbsp; [Apache-2.0](LICENSE)
+**[Install with your agent](#install-it-with-your-agent)** &nbsp;·&nbsp; [Quickstart by hand](#quickstart-profile-1-one-machine) &nbsp;·&nbsp; [Migrate v1 → v2](docs/migrate-v1-to-v2.md) &nbsp;·&nbsp; [Doors](docs/doors.md) &nbsp;·&nbsp; [What works today](FEATURES.md) &nbsp;·&nbsp; [Guide](docs/guide.md) &nbsp;·&nbsp; [Changelog](CHANGELOG.md) &nbsp;·&nbsp; [Apache-2.0](LICENSE)
 <!-- /site:skip -->
 
 Organic Framework (OF) organizes people and AI agents as one organization. Every job is a position, with a canonical name, a system, a role and a mandate, and a person holds a position as an agent can. OF records every agent session, and it lets you see and steer the whole organization, people and agents on one structure, from one place, on top of your agent runtime ([herdr](https://herdr.dev)) and harness (Claude Code first).

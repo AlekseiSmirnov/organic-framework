@@ -163,7 +163,16 @@ def probe_env(d, home=None):
     """The environment of every automation step (AGENTS.md): the target config dir, no herdr binding
     for the nested run, no SSH agent, OF_AUTOMATION."""
     env = {k: v for k, v in os.environ.items() if not k.startswith("HERDR_") and k != "CLAUDE_CODE_SESSION_ID"}
-    env.update({"CLAUDE_CONFIG_DIR": d, "OF_AUTOMATION": "1", "SSH_AUTH_SOCK": "", "OF_PROBE": "1"})
+    env.update({
+        "CLAUDE_CONFIG_DIR": d,
+        "OF_AUTOMATION": "1",
+        "SSH_AUTH_SOCK": "",
+        "OF_PROBE": "1",
+        "DISABLE_TELEMETRY": "1",
+        "DISABLE_ERROR_REPORTING": "1",
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+        "CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY": "1",
+    })
     import pwd  # the harness finds its login in the keychain by user name: a bare job environment lacks it
     user = pwd.getpwuid(os.getuid()).pw_name
     env.setdefault("USER", user)
@@ -891,7 +900,11 @@ def muse_usage(runner=subprocess.run, timeout=60):
     if sys.platform != "darwin":
         return None
     import of_subagent
+    import of_keychain
     try:
+        ok, why = of_subagent.muse_protected()
+        if not ok:
+            return {"error": f"muse keychain not protected: {why}"[:300]}
         with tempfile.TemporaryDirectory(prefix="of-muse-usage-") as run_dir:
             work = os.path.join(run_dir, "work")
             os.makedirs(work)
@@ -903,9 +916,11 @@ def muse_usage(runner=subprocess.run, timeout=60):
             prof = os.path.join(run_dir, "sandbox.sb")
             with open(prof, "w") as fh:
                 fh.write(of_subagent.sandbox_profile(run_dir, reads, writes))
-            r = runner(["/usr/bin/sandbox-exec", "-f", prof, argv[0], "usage", "--json"], env=env, capture_output=True,
-                       text=True, timeout=timeout, cwd=work, stdin=subprocess.DEVNULL)
-    except (of_subagent.SubagentError, OSError, subprocess.SubprocessError) as e:
+            hold_path = os.path.join(of_subagent.muse_login_dir(), "keychain.hold")
+            with of_keychain.Held(of_subagent.muse_keychain(), of_subagent.muse_pw_file(), hold_path):
+                r = runner(["/usr/bin/sandbox-exec", "-f", prof, argv[0], "usage", "--json"], env=env,
+                           capture_output=True, text=True, timeout=timeout, cwd=work, stdin=subprocess.DEVNULL)
+    except (of_subagent.SubagentError, of_keychain.KeychainError, OSError, subprocess.SubprocessError) as e:
         return {"error": str(e)[:300]}
     try:
         d = json.loads(r.stdout or "")

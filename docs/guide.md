@@ -69,4 +69,6 @@ What an agent runs, not you: `of ask` (a card to its owner), `of status` (where 
 - Why OF exists and what it is for: [`mission.md`](mission.md), [`framework.md`](framework.md).
 - The registry, field by field: [`registry.md`](registry.md).
 - The conductor: [`conductor.md`](conductor.md). Onboarding: [`onboarding.md`](onboarding.md).
+- Zero-secret Doors (`of-access` + `of-supervisor`): [`doors.md`](doors.md).
+- Upgrading an existing v1 organization to OF v2: [`migrate-v1-to-v2.md`](migrate-v1-to-v2.md).
 - How to tell whether it helps: [`measure.md`](measure.md).

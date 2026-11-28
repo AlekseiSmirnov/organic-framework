@@ -1,0 +1,98 @@
+#!/usr/bin/env python3
+"""CLI to manage and switch OF implementations per organization."""
+
+import argparse
+import os
+import sys
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+
+import of_impl
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(prog="of-switch", description="Switch OF implementations per organization")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("status", help="show registered implementations and each org's active binding")
+    sub.add_parser("check", help="validate all registered implementations and org bindings")
+
+    add = sub.add_parser("add", help="register an OF implementation checkout")
+    add.add_argument("name", help="short name, e.g. v1, v2")
+    add.add_argument("path", help="path to the organic-framework checkout")
+    add.add_argument("--bench", help="path to the paired bench checkout")
+    add.add_argument("--description", help="short human description")
+    add.add_argument("--default", action="store_true", help="set as default implementation")
+
+    rm = sub.add_parser("remove", help="unregister an unused implementation")
+    rm.add_argument("name")
+
+    st = sub.add_parser("set", help="bind one organization to an implementation (or 'default')")
+    st.add_argument("org", help="organization name in orgs.yaml")
+    st.add_argument("implementation", help="implementation name or 'default'")
+
+    df = sub.add_parser("default", help="set the default implementation")
+    df.add_argument("implementation")
+
+    rs = sub.add_parser("resolve", help="show which implementation would run for a tool/org/cwd")
+    rs.add_argument("--tool", default="of")
+    rs.add_argument("--org")
+    rs.add_argument("--cwd")
+
+    sh = sub.add_parser("install-shims", help="install of/of-hook/of-statusline dispatch shims")
+    sh.add_argument("--bin-dir", default="~/.local/bin")
+    sh.add_argument("--apply", action="store_true", help="actually write shims (default is dry-run)")
+
+    a = p.parse_args(argv)
+    try:
+        if a.cmd == "status":
+            print(of_impl.format_status())
+            return 0
+        if a.cmd == "check":
+            probs = of_impl.check_all()
+            if probs:
+                for pr in probs:
+                    print(f"error: {pr}", file=sys.stderr)
+                return 1
+            print("all implementations and org bindings ok")
+            return 0
+        if a.cmd == "add":
+            e = of_impl.add_implementation(a.name, a.path, bench=a.bench, description=a.description,
+                                           make_default=a.default)
+            print(f"registered {a.name} -> {e['path']}")
+            return 0
+        if a.cmd == "remove":
+            of_impl.remove_implementation(a.name)
+            print(f"removed {a.name}")
+            return 0
+        if a.cmd == "set":
+            of_impl.set_org_implementation(a.org, a.implementation)
+            print(f"{a.org} -> {a.implementation}")
+            return 0
+        if a.cmd == "default":
+            of_impl.set_default(a.implementation)
+            print(f"default -> {a.implementation}")
+            return 0
+        if a.cmd == "resolve":
+            argv_sim = ["--org", a.org] if a.org else []
+            r = of_impl.resolve(tool=a.tool, argv=argv_sim, cwd=a.cwd or os.getcwd())
+            print(f"{r['name']} ({r['reason']}) -> {r['executable']}")
+            return 0
+        if a.cmd == "install-shims":
+            dispatch = os.path.join(HERE, "of-dispatch")
+            acts = of_impl.install_shims(a.bin_dir, dispatch, dry_run=not a.apply)
+            prefix = "wrote" if a.apply else "would write"
+            for target, _ in acts:
+                print(f"{prefix}: {target}")
+            if not a.apply:
+                print("pass --apply to write the shims")
+            return 0
+    except of_impl.ImplError as e:
+        print(f"of-switch: {e}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
