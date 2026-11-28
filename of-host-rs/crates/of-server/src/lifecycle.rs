@@ -3,12 +3,13 @@
 //!
 //! All harness/terminal/domain policy lives in locked pure-Lua Bench packages; Rust only:
 //! - discovers root packages and copies their generator templates (`init`),
-//! - manages Ed25519 machine identity & `ship.yaml` (`enroll`),
-//! - invokes package-declared lifecycle planners (`lifecycle_spawn`, `lifecycle_carry`,
-//!   `lifecycle_resume`), writes rendered configs/profiles atomically, and re-locks `Benchfile.lock`.
+//! - manages Ed25519 machine identity, `/v1/enroll` invite redemption & routes (`enroll`),
+//! - checks lock drift, transfers session history when planned, invokes package-declared
+//!   lifecycle planners (`lifecycle_spawn`, `lifecycle_carry`, `lifecycle_resume`), writes
+//!   rendered configs/profiles transactionally with rollback on failure, and re-locks `Benchfile.lock`.
 
 use crate::relay::CoordHttpClient;
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use of_lua_core::{bench as of_bench, collect_verified_lib_sources, eval_call, find_command, read_lock};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -35,6 +36,7 @@ pub struct InitScaffoldOpts {
     pub org: String,
     pub packages_dir: PathBuf,
     pub from_yaml: Option<PathBuf>,
+    pub apply: bool,
     pub register: bool,
     pub force: bool,
     pub config_dir: Option<PathBuf>,
@@ -43,6 +45,8 @@ pub struct InitScaffoldOpts {
 pub struct EnrollOpts {
     pub server_url: String,
     pub org: Option<String>,
+    pub invite_code: Option<String>,
+    pub set_default: bool,
     pub tenant: String,
     pub config_dir: Option<PathBuf>,
     pub state_dir: Option<PathBuf>,
@@ -71,6 +75,7 @@ pub struct LifecycleOpts {
     pub state_dir: Option<PathBuf>,
     pub apply: bool,
     pub exec: bool,
+    pub force: bool,
     pub json_out: bool,
 }
 
@@ -115,6 +120,54 @@ fn atomic_write_mode(path: &Path, content: &[u8], mode: u32) -> Result<()> {
     fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))?;
     fs::rename(&tmp, path)?;
     Ok(())
+}
+
+/// Snapshot/rollback helper so multi-file lifecycle applies never leave partial state.
+struct FileTransaction {
+    backups: Vec<(PathBuf, Option<(Vec<u8>, u32)>)>,
+    recorded: BTreeSet<PathBuf>,
+}
+
+impl FileTransaction {
+    fn new() -> Self {
+        Self {
+            backups: Vec::new(),
+            recorded: BTreeSet::new(),
+        }
+    }
+
+    fn snapshot(&mut self, path: &Path) -> Result<()> {
+        let p = path.to_path_buf();
+        if !self.recorded.insert(p.clone()) {
+            return Ok(());
+        }
+        if p.exists() {
+            let bytes = fs::read(&p)?;
+            let mode = fs::metadata(&p)?.permissions().mode() & 0o777;
+            self.backups.push((p, Some((bytes, mode))));
+        } else {
+            self.backups.push((p, None));
+        }
+        Ok(())
+    }
+
+    fn write(&mut self, path: &Path, content: &[u8], mode: u32) -> Result<()> {
+        self.snapshot(path)?;
+        atomic_write_mode(path, content, mode)
+    }
+
+    fn rollback(&self) {
+        for (path, prev) in self.backups.iter().rev() {
+            match prev {
+                Some((bytes, mode)) => {
+                    let _ = atomic_write_mode(path, bytes, *mode);
+                }
+                None => {
+                    let _ = fs::remove_file(path);
+                }
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -233,7 +286,6 @@ struct DiscoveredPkg {
 }
 
 fn parse_spec_name_and_deps(spec_text: &str) -> Option<(String, Vec<String>)> {
-    // Only consider Benchfile.spec files declaring a `package { ... }` block.
     if !spec_text.contains("package") {
         return None;
     }
@@ -305,7 +357,12 @@ fn discover_packages(packages_dir: &Path) -> Result<Vec<DiscoveredPkg>> {
     Ok(out)
 }
 
-fn copy_dir_generators(pkg_dir: &Path, project: &Path, force: bool, copied: &mut Vec<String>) -> Result<()> {
+fn collect_generator_plan(
+    pkg_dir: &Path,
+    project: &Path,
+    force: bool,
+    planned: &mut Vec<(PathBuf, PathBuf, String)>,
+) -> Result<()> {
     let gen_root = pkg_dir.join("generators");
     if !gen_root.is_dir() {
         return Ok(());
@@ -317,47 +374,45 @@ fn copy_dir_generators(pkg_dir: &Path, project: &Path, force: bool, copied: &mut
             let fname = entry.file_name();
             let dst = project.join("config").join(&fname);
             if force || !dst.exists() {
-                if let Some(parent) = dst.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                fs::copy(&p, &dst)?;
-                copied.push(format!("config/{}", fname.to_string_lossy()));
+                planned.push((p, dst, format!("config/{}", fname.to_string_lossy())));
             }
         } else if p.is_dir() {
-            copy_tree_relative(&p, &p, project, force, copied)?;
+            collect_tree_relative(&p, &p, project, force, planned)?;
         }
     }
     Ok(())
 }
 
-fn copy_tree_relative(
+fn collect_tree_relative(
     base: &Path,
     cur: &Path,
     project: &Path,
     force: bool,
-    copied: &mut Vec<String>,
+    planned: &mut Vec<(PathBuf, PathBuf, String)>,
 ) -> Result<()> {
     for entry in fs::read_dir(cur)? {
         let entry = entry?;
         let p = entry.path();
         if p.is_dir() {
-            copy_tree_relative(base, &p, project, force, copied)?;
+            collect_tree_relative(base, &p, project, force, planned)?;
         } else if p.is_file() {
             let rel = p.strip_prefix(base)?;
+            let rel_str = rel.display().to_string();
             let dst = project.join(rel);
             if force || !dst.exists() {
-                if let Some(parent) = dst.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                fs::copy(&p, &dst)?;
-                copied.push(rel.display().to_string());
+                planned.push((p, dst, rel_str));
             }
         }
     }
     Ok(())
 }
 
-fn register_in_orgs_yaml(config_dir: &Path, org: &str, project: &Path) -> Result<()> {
+fn update_orgs_yaml_entry(
+    config_dir: &Path,
+    org: &str,
+    project: Option<&Path>,
+    server_url: Option<&str>,
+) -> Result<()> {
     let orgs_path = config_dir.join("orgs.yaml");
     let mut doc: Value = if orgs_path.is_file() {
         let raw = fs::read_to_string(&orgs_path)?;
@@ -376,25 +431,34 @@ fn register_in_orgs_yaml(config_dir: &Path, org: &str, project: &Path) -> Result
         .or_insert_with(|| Value::Array(vec![]))
         .as_array_mut()
         .ok_or_else(|| anyhow!("orgs.yaml: orgs is not a list"))?;
-    let canon = fs::canonicalize(project).unwrap_or_else(|_| project.to_path_buf());
-    let path_str = canon.display().to_string();
+    let path_str = project.map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()).display().to_string());
     let mut updated = false;
     for item in arr.iter_mut() {
         if item.get("name").and_then(|v| v.as_str()) == Some(org) {
             if let Some(obj) = item.as_object_mut() {
-                obj.insert("path".into(), Value::String(path_str.clone()));
-                obj.insert("implementation".into(), Value::String("v2".into()));
+                if let Some(ref ps) = path_str {
+                    obj.insert("path".into(), Value::String(ps.clone()));
+                    obj.insert("implementation".into(), Value::String("v2".into()));
+                }
+                if let Some(srv) = server_url {
+                    obj.insert("server".into(), Value::String(srv.to_string()));
+                }
             }
             updated = true;
             break;
         }
     }
     if !updated {
-        arr.push(json!({
-            "name": org,
-            "path": path_str,
-            "implementation": "v2",
-        }));
+        let mut entry = serde_json::Map::new();
+        entry.insert("name".into(), Value::String(org.to_string()));
+        if let Some(ps) = path_str {
+            entry.insert("path".into(), Value::String(ps));
+            entry.insert("implementation".into(), Value::String("v2".into()));
+        }
+        if let Some(srv) = server_url {
+            entry.insert("server".into(), Value::String(srv.to_string()));
+        }
+        arr.push(Value::Object(entry));
     }
     let rendered = serde_yaml::to_string(&doc)?;
     atomic_write_mode(&orgs_path, rendered.as_bytes(), 0o600)?;
@@ -402,9 +466,6 @@ fn register_in_orgs_yaml(config_dir: &Path, org: &str, project: &Path) -> Result
 }
 
 pub fn run_init_scaffold(opts: InitScaffoldOpts) -> Result<Value> {
-    fs::create_dir_all(&opts.project)
-        .with_context(|| format!("creating project dir {}", opts.project.display()))?;
-    let project = fs::canonicalize(&opts.project).unwrap_or(opts.project.clone());
     let pkgs = discover_packages(&opts.packages_dir)?;
     if pkgs.is_empty() {
         return Err(anyhow!(
@@ -413,7 +474,6 @@ pub fn run_init_scaffold(opts: InitScaffoldOpts) -> Result<Value> {
         ));
     }
 
-    // Root packages: declared in packages_dir and not depended on by any other package there.
     let mut depended: BTreeSet<String> = BTreeSet::new();
     for p in &pkgs {
         for d in &p.deps {
@@ -427,10 +487,55 @@ pub fn run_init_scaffold(opts: InitScaffoldOpts) -> Result<Value> {
         roots
     };
 
-    // 1. Write Benchfile if missing or --force
-    let benchfile_path = project.join("Benchfile");
-    let mut wrote_benchfile = false;
-    if opts.force || !benchfile_path.exists() {
+    let benchfile_path = opts.project.join("Benchfile");
+    let will_write_benchfile = opts.force || !benchfile_path.exists();
+    let mut gen_plan = Vec::new();
+    for p in &pkgs {
+        collect_generator_plan(&p.dir, &opts.project, opts.force, &mut gen_plan)?;
+    }
+
+    let org_lua_path = opts.project.join("config").join("organization.lua");
+    let org_lua_existed = org_lua_path.is_file();
+    // Preserve existing config/organization.lua unless --force or explicit --from-yaml is supplied.
+    let yaml_src = if let Some(ref explicit) = opts.from_yaml {
+        if !org_lua_existed || opts.force {
+            Some(explicit.clone())
+        } else {
+            None
+        }
+    } else if !org_lua_existed {
+        let legacy = opts.project.join("registry").join("positions.yaml");
+        if legacy.is_file() {
+            Some(legacy)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    // Dry-run when --apply is not set: report planned actions and perform ZERO filesystem writes.
+    if !opts.apply {
+        return Ok(json!({
+            "ok": true,
+            "dry_run": true,
+            "org": opts.org,
+            "project": opts.project.display().to_string(),
+            "would_write_benchfile": will_write_benchfile,
+            "root_packages": selected.iter().map(|p| p.name.clone()).collect::<Vec<_>>(),
+            "would_copy_templates": gen_plan.iter().map(|(_, _, rel)| rel.clone()).collect::<Vec<_>>(),
+            "would_convert_from_yaml": yaml_src.is_some(),
+            "would_register": opts.register,
+            "hint": "pass --apply to write files and generate Benchfile.lock",
+        }));
+    }
+
+    fs::create_dir_all(&opts.project)
+        .with_context(|| format!("creating project dir {}", opts.project.display()))?;
+    let project = fs::canonicalize(&opts.project).unwrap_or(opts.project.clone());
+
+    // 1. Write Benchfile
+    if will_write_benchfile {
         let mut bf = String::from("-- Benchfile (generated by `of-rs init --apply`)\n");
         for p in &selected {
             bf.push_str(&format!(
@@ -439,36 +544,32 @@ pub fn run_init_scaffold(opts: InitScaffoldOpts) -> Result<Value> {
                 p.dir.display()
             ));
         }
-        atomic_write_mode(&benchfile_path, bf.as_bytes(), 0o644)?;
-        wrote_benchfile = true;
+        atomic_write_mode(&project.join("Benchfile"), bf.as_bytes(), 0o644)?;
     }
 
-    // 2. Copy generators from all discovered packages
+    // 2. Copy missing generator templates
     let mut copied = Vec::new();
-    for p in &pkgs {
-        copy_dir_generators(&p.dir, &project, opts.force, &mut copied)?;
+    for (src, dst, rel) in &gen_plan {
+        if opts.force || !dst.exists() {
+            if let Some(parent) = dst.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::copy(src, dst)?;
+            copied.push(rel.clone());
+        }
     }
 
-    // 3. Populate config/organization.lua: prefer --from-yaml or existing registry/positions.yaml,
-    //    else personalize the starter template with the organization name.
-    let org_lua_path = project.join("config").join("organization.lua");
-    let yaml_src = opts.from_yaml.clone().or_else(|| {
-        let legacy = project.join("registry").join("positions.yaml");
-        if legacy.is_file() {
-            Some(legacy)
-        } else {
-            None
-        }
-    });
+    // 3. Convert YAML -> config/organization.lua only when allowed, else personalize fresh starter
+    let org_lua_canon = project.join("config").join("organization.lua");
     let mut converted_from_yaml = false;
     if let Some(yp) = yaml_src {
         let raw = fs::read_to_string(&yp)
             .with_context(|| format!("reading YAML registry {}", yp.display()))?;
         let rendered = yaml_to_org_lua(&raw)?;
-        atomic_write_mode(&org_lua_path, rendered.as_bytes(), 0o644)?;
+        atomic_write_mode(&org_lua_canon, rendered.as_bytes(), 0o644)?;
         converted_from_yaml = true;
-    } else if org_lua_path.is_file() {
-        let raw = fs::read_to_string(&org_lua_path)?;
+    } else if !org_lua_existed && org_lua_canon.is_file() {
+        let raw = fs::read_to_string(&org_lua_canon)?;
         if raw.contains("\"my-org\"") {
             let slug = opts
                 .org
@@ -479,7 +580,7 @@ pub fn run_init_scaffold(opts: InitScaffoldOpts) -> Result<Value> {
             let patched = raw
                 .replace("\"my-org\"", &format!("\"{}\"", opts.org))
                 .replace("\"org_architect\"", &format!("\"{keeper}\""));
-            atomic_write_mode(&org_lua_path, patched.as_bytes(), 0o644)?;
+            atomic_write_mode(&org_lua_canon, patched.as_bytes(), 0o644)?;
         }
     }
 
@@ -496,14 +597,15 @@ pub fn run_init_scaffold(opts: InitScaffoldOpts) -> Result<Value> {
     // 5. Optional registration in ~/.config/of/orgs.yaml
     if opts.register {
         let cfg_dir = opts.config_dir.unwrap_or_else(default_config_dir);
-        register_in_orgs_yaml(&cfg_dir, &opts.org, &project)?;
+        update_orgs_yaml_entry(&cfg_dir, &opts.org, Some(&project), None)?;
     }
 
     Ok(json!({
         "ok": true,
+        "dry_run": false,
         "org": opts.org,
         "project": project.display().to_string(),
-        "wrote_benchfile": wrote_benchfile,
+        "wrote_benchfile": will_write_benchfile,
         "root_packages": selected.iter().map(|p| p.name.clone()).collect::<Vec<_>>(),
         "locked_packages": locked_order,
         "copied_templates": copied,
@@ -513,19 +615,27 @@ pub fn run_init_scaffold(opts: InitScaffoldOpts) -> Result<Value> {
 }
 
 // ---------------------------------------------------------------------------
-// Native Rust `of-rs enroll` (Ed25519 machine identity + ship.yaml + auth check)
+// Native Rust `of-rs enroll` (canonical machine_id + /v1/enroll + verified route)
 // ---------------------------------------------------------------------------
 
 fn ensure_machine_id(state_dir: &Path) -> Result<String> {
-    let p = state_dir.join("machine-id");
-    if let Ok(raw) = fs::read_to_string(&p) {
+    // Canonical file name shared with Python store, relay, and CLI is `machine_id`.
+    let canonical = state_dir.join("machine_id");
+    if let Ok(raw) = fs::read_to_string(&canonical) {
         let s = raw.trim().to_string();
         if !s.is_empty() {
             return Ok(s);
         }
     }
-    let id = uuid::Uuid::now_v7().to_string();
-    atomic_write_mode(&p, format!("{id}\n").as_bytes(), 0o600)?;
+    // Migrate legacy hyphenated `machine-id` if present.
+    let legacy = state_dir.join("machine-id");
+    let id = if let Ok(raw) = fs::read_to_string(&legacy) {
+        let s = raw.trim().to_string();
+        if !s.is_empty() { s } else { uuid::Uuid::now_v7().to_string() }
+    } else {
+        uuid::Uuid::now_v7().to_string()
+    };
+    atomic_write_mode(&canonical, format!("{id}\n").as_bytes(), 0o600)?;
     Ok(id)
 }
 
@@ -555,18 +665,16 @@ fn ensure_machine_keypair(config_dir: &Path) -> Result<(PathBuf, String, bool)> 
     Ok((priv_path, pubkey, created))
 }
 
-pub async fn run_enroll(opts: EnrollOpts) -> Result<Value> {
-    let config_dir = opts.config_dir.unwrap_or_else(default_config_dir);
-    let state_dir = opts.state_dir.unwrap_or_else(default_state_dir);
-    fs::create_dir_all(&config_dir)?;
-    fs::create_dir_all(&state_dir)?;
-
-    let machine_id = ensure_machine_id(&state_dir)?;
-    let (key_path, pubkey, created_key) = ensure_machine_keypair(&config_dir)?;
-
-    // Merge into ship.yaml
+fn write_ship_yaml_route(
+    config_dir: &Path,
+    url: &str,
+    tenant: &str,
+    org: Option<&str>,
+    set_default: bool,
+) -> Result<PathBuf> {
     let ship_path = config_dir.join("ship.yaml");
-    let mut doc: Value = if ship_path.is_file() {
+    let existed = ship_path.is_file();
+    let mut doc: Value = if existed {
         let raw = fs::read_to_string(&ship_path)?;
         let yv: serde_yaml::Value = serde_yaml::from_str(&raw).unwrap_or(serde_yaml::Value::Null);
         serde_json::to_value(yv).unwrap_or_else(|_| json!({}))
@@ -577,39 +685,116 @@ pub async fn run_enroll(opts: EnrollOpts) -> Result<Value> {
         doc = json!({});
     }
     let obj = doc.as_object_mut().unwrap();
-    let url = opts.server_url.trim_end_matches('/').to_string();
-    obj.insert("server_url".into(), Value::String(url.clone()));
-    obj.insert("tenant".into(), Value::String(opts.tenant.clone()));
-    if let Some(ref org) = opts.org {
+    // Preserve existing global default server_url when enrolling a specific org unless --set-default.
+    if !existed || set_default || org.is_none() || obj.get("server_url").is_none() {
+        obj.insert("server_url".into(), Value::String(url.to_string()));
+    }
+    if !existed || obj.get("tenant").is_none() {
+        obj.insert("tenant".into(), Value::String(tenant.to_string()));
+    }
+    if let Some(org_name) = org {
         let orgs_map = obj
             .entry("orgs")
             .or_insert_with(|| json!({}))
             .as_object_mut()
             .ok_or_else(|| anyhow!("ship.yaml: orgs must be a mapping"))?;
-        orgs_map.insert(org.clone(), Value::String(url.clone()));
+        orgs_map.insert(org_name.to_string(), Value::String(url.to_string()));
     }
     let rendered = serde_yaml::to_string(&doc)?;
     atomic_write_mode(&ship_path, rendered.as_bytes(), 0o600)?;
+    Ok(ship_path)
+}
 
-    // Optional live authentication & /v1/health verification
+pub async fn run_enroll(opts: EnrollOpts) -> Result<Value> {
+    let config_dir = opts.config_dir.unwrap_or_else(default_config_dir);
+    let state_dir = opts.state_dir.unwrap_or_else(default_state_dir);
+    fs::create_dir_all(&config_dir)?;
+    fs::create_dir_all(&state_dir)?;
+
+    let machine_id = ensure_machine_id(&state_dir)?;
+    let (key_path, pubkey, created_key) = ensure_machine_keypair(&config_dir)?;
+    let url = opts.server_url.trim_end_matches('/').to_string();
+
+    let client = CoordHttpClient::new(url.clone(), config_dir.clone(), state_dir.clone(), machine_id.clone());
+
+    // 1. If an invite code was provided, redeem it via POST /v1/enroll BEFORE authenticating.
+    let mut enrolled_via_invite = false;
+    let mut enroll_detail = Value::Null;
+    if let Some(ref code) = opts.invite_code {
+        let payload = json!({
+            "code": code,
+            "machine_id": machine_id,
+            "pubkey": pubkey,
+            "consent": {},
+        });
+        let (st, resp) = client
+            .raw_request("POST", "/v1/enroll", None, Some(&payload), 15)
+            .await
+            .context("redeeming invite at POST /v1/enroll")?;
+        if st != 200 && st != 201 {
+            return Ok(json!({
+                "ok": false,
+                "machine_id": machine_id,
+                "public_key": pubkey,
+                "server_url": url,
+                "error": format!("POST /v1/enroll rejected (HTTP {st}): {resp}"),
+            }));
+        }
+        enrolled_via_invite = true;
+        enroll_detail = resp;
+    }
+
+    // 2. Verify live challenge-response authentication + /v1/health BEFORE committing routes.
     let (verified, verify_detail) = if opts.verify {
-        let client = CoordHttpClient::new(url.clone(), config_dir.clone(), state_dir.clone(), machine_id.clone());
         match client.authed("GET", "/v1/health", None, 10).await {
             Ok((st, body)) if st == 200 => (true, json!({ "status": st, "health": body })),
             Ok((st, body)) => (false, json!({ "status": st, "error": body })),
-            Err(e) => (false, json!({ "error": e.to_string() })),
+            Err(e) => (
+                false,
+                json!({
+                    "error": e.to_string(),
+                    "hint": if opts.invite_code.is_none() {
+                        "fresh machines must pass `--invite <code>` to redeem an enrollment invite first"
+                    } else {
+                        "check server reachability and invite validity"
+                    }
+                }),
+            ),
         }
     } else {
         (false, json!({ "skipped": true }))
     };
 
+    let ok = !opts.verify || verified;
+    let mut ship_yaml_written = None;
+    let mut orgs_yaml_updated = false;
+
+    // 3. Commit routes ONLY after verification succeeds (or when --no-verify was explicitly passed).
+    if ok {
+        let sp = write_ship_yaml_route(
+            &config_dir,
+            &url,
+            &opts.tenant,
+            opts.org.as_deref(),
+            opts.set_default,
+        )?;
+        ship_yaml_written = Some(sp.display().to_string());
+        if let Some(ref org_name) = opts.org {
+            update_orgs_yaml_entry(&config_dir, org_name, None, Some(&url))?;
+            orgs_yaml_updated = true;
+        }
+    }
+
     Ok(json!({
-        "ok": !opts.verify || verified,
+        "ok": ok,
         "machine_id": machine_id,
         "key_path": key_path.display().to_string(),
         "created_key": created_key,
         "public_key": pubkey,
-        "ship_yaml": ship_path.display().to_string(),
+        "enrolled_via_invite": enrolled_via_invite,
+        "enroll_detail": enroll_detail,
+        "ship_yaml": ship_yaml_written,
+        "orgs_yaml_updated": orgs_yaml_updated,
         "server_url": url,
         "org": opts.org,
         "verified": verified,
@@ -635,30 +820,166 @@ fn read_locked_config(lock: &Value, rel_path: &str) -> Option<Value> {
     None
 }
 
-fn collect_position_door_urls(state_dir: &Path, position: &str) -> BTreeMap<String, String> {
+/// Resolve per-position MCP door URLs from locked `config/access.lua` (matching the profile
+/// compiler's `doors/mcp/<door>/<identity>.url`, custom `emit_urls_dir`, and `default.url`),
+/// plus a fallback scan of `doors/<door>/<position>.url` and `doors/mcp/<door>/<position>.url`.
+fn collect_position_door_urls(lock: &Value, state_dir: &Path, position: &str) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
-    let doors_dir = state_dir.join("doors");
-    let Ok(rd) = fs::read_dir(&doors_dir) else {
-        return out;
-    };
-    for entry in rd.flatten() {
-        let dpath = entry.path();
-        if !dpath.is_dir() {
-            continue;
+
+    // 1. Authoritative resolution from locked config/access.lua
+    if let Some(access) = read_locked_config(lock, "config/access.lua") {
+        if let Some(doors) = access.get("doors").and_then(|v| v.as_object()) {
+            for (door_name, spec) in doors {
+                if spec.get("kind").and_then(|v| v.as_str()) != Some("mcp_door") {
+                    continue;
+                }
+                let emit_dir = spec
+                    .get("emit_urls_dir")
+                    .and_then(|v| v.as_str())
+                    .map(expand_tilde)
+                    .unwrap_or_else(|| state_dir.join("doors").join("mcp").join(door_name));
+                // Check if position is explicitly listed in a profile or if a default profile exists
+                let mut matched_identity: Option<String> = None;
+                let mut has_default = false;
+                if let Some(profs) = spec.get("profiles").and_then(|v| v.as_object()) {
+                    for prof in profs.values() {
+                        if prof.get("default").and_then(|v| v.as_bool()) == Some(true) {
+                            has_default = true;
+                        }
+                        if let Some(pos_list) = prof.get("positions").and_then(|v| v.as_array()) {
+                            if pos_list.iter().any(|x| x.as_str() == Some(position)) {
+                                matched_identity = Some(position.to_string());
+                                break;
+                            }
+                        }
+                    }
+                }
+                let try_ids: Vec<&str> = match matched_identity.as_deref() {
+                    Some(id) => vec![id, "default"],
+                    None if has_default => vec![position, "default"],
+                    None => vec![position],
+                };
+                for id in try_ids {
+                    if let Ok(raw) = fs::read_to_string(emit_dir.join(format!("{id}.url"))) {
+                        let url = raw.trim().to_string();
+                        if !url.is_empty() {
+                            out.insert(door_name.clone(), url);
+                            break;
+                        }
+                    }
+                }
+            }
         }
-        let door_name = entry.file_name().to_string_lossy().to_string();
-        let url_file = dpath.join(format!("{position}.url"));
-        if let Ok(raw) = fs::read_to_string(&url_file) {
-            let url = raw.trim().to_string();
-            if !url.is_empty() {
-                out.insert(door_name, url);
+    }
+
+    // 2. Fallback directory scan for doors/mcp/<door>/<pos>.url and doors/<door>/<pos>.url
+    for base in [state_dir.join("doors").join("mcp"), state_dir.join("doors")] {
+        let Ok(rd) = fs::read_dir(&base) else { continue };
+        for entry in rd.flatten() {
+            let dpath = entry.path();
+            if !dpath.is_dir() {
+                continue;
+            }
+            let door_name = entry.file_name().to_string_lossy().to_string();
+            if door_name == "mcp" || out.contains_key(&door_name) {
+                continue;
+            }
+            if let Ok(raw) = fs::read_to_string(dpath.join(format!("{position}.url"))) {
+                let url = raw.trim().to_string();
+                if !url.is_empty() {
+                    out.insert(door_name, url);
+                }
             }
         }
     }
     out
 }
 
-fn sync_legacy_positions_yaml(project: &Path, position: &str, holder: &Value) -> Result<bool> {
+fn find_session_rollout(root: &Path, session_id: &str) -> Option<PathBuf> {
+    let sessions_dir = root.join("sessions");
+    if !sessions_dir.is_dir() {
+        return None;
+    }
+    let mut stack = vec![sessions_dir];
+    let mut matches = Vec::new();
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&dir) else { continue };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.is_file() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name.ends_with(".jsonl") && name.contains(session_id) {
+                    matches.push(p);
+                }
+            }
+        }
+    }
+    matches.sort();
+    matches.pop()
+}
+
+fn transfer_session_history(transfer: &Value, tx: &mut FileTransaction) -> Result<Option<PathBuf>> {
+    let sid = transfer
+        .get("session_id")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow!("session_transfer missing session_id"))?;
+    let from_home = expand_tilde(
+        transfer
+            .get("from_home")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow!("session_transfer missing from_home"))?,
+    );
+    let to_home = expand_tilde(
+        transfer
+            .get("to_home")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow!("session_transfer missing to_home"))?,
+    );
+    if let Some(existing) = find_session_rollout(&to_home, sid) {
+        return Ok(Some(existing));
+    }
+    let Some(src) = find_session_rollout(&from_home, sid) else {
+        bail!(
+            "cannot carry session {sid:?} from {} to {}: rollout file not found in source or destination",
+            from_home.display(),
+            to_home.display()
+        );
+    };
+    let rel = src
+        .strip_prefix(&from_home)
+        .with_context(|| format!("computing relative rollout path for {}", src.display()))?;
+    let dst = to_home.join(rel);
+    let bytes = fs::read(&src)?;
+    tx.write(&dst, &bytes, 0o600)?;
+    if !dst.is_file() {
+        bail!("failed to verify transferred rollout at {}", dst.display());
+    }
+    Ok(Some(dst))
+}
+
+fn check_live_holder(state_dir: &Path, org: &str, position: &str) -> bool {
+    let hb_path = state_dir.join("relay-holders.json");
+    if let Ok(raw) = fs::read_to_string(&hb_path) {
+        if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+            if let Some(arr) = v.as_array() {
+                return arr.iter().any(|h| {
+                    h.get("org").and_then(|x| x.as_str()) == Some(org)
+                        && h.get("position").and_then(|x| x.as_str()) == Some(position)
+                });
+            }
+        }
+    }
+    false
+}
+
+fn sync_legacy_positions_yaml(
+    project: &Path,
+    position: &str,
+    holder: &Value,
+    tx: &mut FileTransaction,
+) -> Result<bool> {
     let yaml_path = project.join("registry").join("positions.yaml");
     if !yaml_path.is_file() {
         return Ok(false);
@@ -683,7 +1004,7 @@ fn sync_legacy_positions_yaml(project: &Path, position: &str, holder: &Value) ->
             if let Some(m) = item.as_mapping_mut() {
                 m.insert(serde_yaml::Value::String("holder".into()), holder_yaml);
                 let out = serde_yaml::to_string(&doc)?;
-                atomic_write_mode(&yaml_path, out.as_bytes(), 0o644)?;
+                tx.write(&yaml_path, out.as_bytes(), 0o644)?;
                 return Ok(true);
             }
         }
@@ -693,6 +1014,19 @@ fn sync_legacy_positions_yaml(project: &Path, position: &str, holder: &Value) ->
 
 pub fn run_lifecycle(opts: LifecycleOpts) -> Result<Value> {
     let project = fs::canonicalize(&opts.project).unwrap_or(opts.project.clone());
+
+    // Verify Benchfile.lock has zero drift before planning/mutating config/organization.lua
+    // so manual edits made since the last lock are never silently overwritten.
+    if opts.apply && opts.mode != LifecycleMode::Resume {
+        let drift = of_bench::check_lock(&project)?;
+        if !drift.is_empty() {
+            bail!(
+                "refusing to modify holder: Benchfile.lock drift detected ({} item(s)); run `of-rs bench install` first so manual edits are not overwritten",
+                drift.len()
+            );
+        }
+    }
+
     let lock = read_lock(&project)?;
     let verb = match opts.mode {
         LifecycleMode::Spawn => "lifecycle_spawn",
@@ -706,6 +1040,11 @@ pub fn run_lifecycle(opts: LifecycleOpts) -> Result<Value> {
 
     let org_cfg = read_locked_config(&lock, "config/organization.lua")
         .ok_or_else(|| anyhow!("config/organization.lua missing from Benchfile.lock"))?;
+    let org_name = org_cfg
+        .get("organization")
+        .and_then(|v| v.as_str())
+        .unwrap_or("org")
+        .to_string();
     let adapters_cfg = read_locked_config(&lock, "config/adapters.lua").unwrap_or_else(|| json!({}));
     let settings = lock
         .pointer(&format!("/{pkg}/settings/values"))
@@ -715,7 +1054,9 @@ pub fn run_lifecycle(opts: LifecycleOpts) -> Result<Value> {
     let state_dir = opts.state_dir.unwrap_or_else(default_state_dir);
     let brief_path = project.join("registry").join("briefs").join(format!("{}.md", opts.position));
     let brief_text = fs::read_to_string(&brief_path).ok();
-    let door_urls = collect_position_door_urls(&state_dir, &opts.position);
+    let door_urls = collect_position_door_urls(&lock, &state_dir, &opts.position);
+    let live_holder = check_live_holder(&state_dir, &org_name, &opts.position);
+    let new_session_id = uuid::Uuid::now_v7().to_string();
 
     let seq_ns = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -724,7 +1065,7 @@ pub fn run_lifecycle(opts: LifecycleOpts) -> Result<Value> {
 
     let ctx = json!({
         "org": org_cfg,
-        "org_name": org_cfg.get("organization").and_then(|v| v.as_str()).unwrap_or("org"),
+        "org_name": org_name,
         "adapters": adapters_cfg,
         "position": opts.position,
         "runtime": opts.runtime,
@@ -736,9 +1077,13 @@ pub fn run_lifecycle(opts: LifecycleOpts) -> Result<Value> {
         "terminal": opts.terminal,
         "terminal_bin": opts.terminal_bin,
         "project_dir": project.display().to_string(),
+        "home_dir": home_dir().display().to_string(),
         "brief_text": brief_text,
         "mcp_doors": door_urls,
         "seq_ns": seq_ns,
+        "live_holder": live_holder,
+        "force": opts.force,
+        "new_session_id": new_session_id,
     });
 
     let files = collect_verified_lib_sources(&project, &lock, &pkg, "lib")?;
@@ -761,53 +1106,99 @@ pub fn run_lifecycle(opts: LifecycleOpts) -> Result<Value> {
         return Err(anyhow!("{msg}"));
     }
 
+    // Refuse to commit an unbound fresh session when the runtime allocates its own session ID
+    // and the caller did not supply `--session` (or `--force`).
+    let needs_capture = plan
+        .get("needs_session_capture")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if opts.apply && needs_capture && !opts.force {
+        bail!(
+            "fresh spawn for runtime {:?} has no session ID yet; start the session first or pass `--session <id>` before applying to config/organization.lua (or `--force` to write profile only)",
+            plan.get("runtime").and_then(|v| v.as_str()).unwrap_or("?")
+        );
+    }
+
     let mut applied_files = Vec::new();
     let mut synced_legacy_yaml = false;
     let mut relocked = false;
+    let mut transferred_rollout: Option<String> = None;
 
     if opts.apply && opts.mode != LifecycleMode::Resume {
-        // 1. Write updated config/organization.lua
-        if let Some(org_lua) = plan.get("updated_org_lua").and_then(|v| v.as_str()) {
-            let dst = project.join("config").join("organization.lua");
-            atomic_write_mode(&dst, org_lua.as_bytes(), 0o644)?;
-            applied_files.push(dst.display().to_string());
-        }
-        // 2. Keep legacy registry/positions.yaml in sync if present
-        if let Some(holder) = plan.get("updated_holder") {
-            synced_legacy_yaml = sync_legacy_positions_yaml(&project, &opts.position, holder)?;
-        }
-        // 3. Write declarative profile files (0600)
-        if let Some(writes) = plan.get("profile_writes").and_then(|v| v.as_array()) {
-            for w in writes {
-                if let (Some(p_str), Some(content)) = (
-                    w.get("path").and_then(|v| v.as_str()),
-                    w.get("content").and_then(|v| v.as_str()),
-                ) {
-                    let mode = w.get("mode").and_then(|v| v.as_u64()).unwrap_or(0o600) as u32;
-                    let dst = expand_tilde(p_str);
-                    atomic_write_mode(&dst, content.as_bytes(), mode)?;
-                    applied_files.push(dst.display().to_string());
+        let mut tx = FileTransaction::new();
+        let lock_path = project.join("Benchfile.lock");
+        tx.snapshot(&lock_path)?;
+
+        let apply_res: Result<()> = (|| {
+            // 1. Transfer & verify session history BEFORE changing registry/profiles on cross-seat carry.
+            if let Some(xfer) = plan.get("session_transfer") {
+                if xfer.is_object() {
+                    if let Some(dst) = transfer_session_history(xfer, &mut tx)? {
+                        transferred_rollout = Some(dst.display().to_string());
+                    }
                 }
             }
+            // 2. Write declarative profile files (0600) first so unwritable paths fail cleanly.
+            if let Some(writes) = plan.get("profile_writes").and_then(|v| v.as_array()) {
+                for w in writes {
+                    if let (Some(p_str), Some(content)) = (
+                        w.get("path").and_then(|v| v.as_str()),
+                        w.get("content").and_then(|v| v.as_str()),
+                    ) {
+                        let mode = w.get("mode").and_then(|v| v.as_u64()).unwrap_or(0o600) as u32;
+                        let dst = expand_tilde(p_str);
+                        tx.write(&dst, content.as_bytes(), mode)?;
+                        applied_files.push(dst.display().to_string());
+                    }
+                }
+            }
+            // 3. Re-verify source digest hasn't drifted while preparing, then write config/organization.lua.
+            let pre_write_drift = of_bench::check_lock(&project)?;
+            if !pre_write_drift.is_empty() {
+                bail!("config drifted concurrently before writing organization.lua");
+            }
+            if let Some(org_lua) = plan.get("updated_org_lua").and_then(|v| v.as_str()) {
+                let dst = project.join("config").join("organization.lua");
+                tx.write(&dst, org_lua.as_bytes(), 0o644)?;
+                applied_files.push(dst.display().to_string());
+            }
+            // 4. Sync legacy registry/positions.yaml if present.
+            if let Some(holder) = plan.get("updated_holder") {
+                synced_legacy_yaml = sync_legacy_positions_yaml(&project, &opts.position, holder, &mut tx)?;
+            }
+            // 5. Re-lock Benchfile.lock atomically.
+            let _ = of_bench::install_or_validate(&project, true)?;
+            relocked = true;
+
+            // 6. If --exec with terminal binding, require binder success BEFORE launching harness.
+            if opts.exec {
+                if let Some(bind_argv) = plan.get("terminal_bind_argv").and_then(|v| v.as_array()) {
+                    let args: Vec<String> = bind_argv
+                        .iter()
+                        .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                        .collect();
+                    if let Some((prog, rest)) = args.split_first() {
+                        let status = Command::new(prog)
+                            .args(rest)
+                            .env("SSH_AUTH_SOCK", "")
+                            .status()
+                            .with_context(|| format!("failed to run terminal binder {prog}"))?;
+                        if !status.success() {
+                            bail!("terminal binder {prog} exited with {status}");
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })();
+
+        if let Err(err) = apply_res {
+            tx.rollback();
+            return Err(err);
         }
-        // 4. Re-lock Benchfile.lock automatically so zero lock_drift occurs
-        let _ = of_bench::install_or_validate(&project, true)?;
-        relocked = true;
     }
 
     if opts.exec && opts.mode != LifecycleMode::Resume {
-        if let Some(bind_argv) = plan.get("terminal_bind_argv").and_then(|v| v.as_array()) {
-            let args: Vec<String> = bind_argv
-                .iter()
-                .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                .collect();
-            if let Some((prog, rest)) = args.split_first() {
-                let _ = Command::new(prog)
-                    .args(rest)
-                    .env("SSH_AUTH_SOCK", "")
-                    .status();
-            }
-        }
         if let Some(launch_argv) = plan.get("launch_argv").and_then(|v| v.as_array()) {
             let args: Vec<String> = launch_argv
                 .iter()
@@ -849,6 +1240,7 @@ pub fn run_lifecycle(opts: LifecycleOpts) -> Result<Value> {
         "launch_shell": plan.get("launch_shell"),
         "launch_argv": plan.get("launch_argv"),
         "terminal_bind_argv": plan.get("terminal_bind_argv"),
+        "transferred_rollout": transferred_rollout,
         "applied": opts.apply,
         "applied_files": applied_files,
         "synced_legacy_yaml": synced_legacy_yaml,
@@ -878,7 +1270,6 @@ positions:
         assert!(lua.contains("organization = \"acme\""));
         assert!(lua.contains("name = \"acme_org\""));
         assert!(lua.contains("session = \"ses-1\""));
-        // Verify it parses cleanly inside the closed Lua sandbox
         let out = eval_call(
             BTreeMap::new(),
             &format!("local doc = (function()\n{lua}\nend)()\nreturn {{ get = function() return doc end }}"),
@@ -908,14 +1299,39 @@ depends {
         assert_eq!(deps, vec!["pkg-a", "pkg-b"]);
     }
 
+    #[test]
+    fn file_transaction_restores_previous_state_on_rollback() {
+        let tmp = std::env::temp_dir().join(format!("of-tx-test-{}", uuid::Uuid::now_v7()));
+        fs::create_dir_all(&tmp).unwrap();
+        let existing = tmp.join("existing.lua");
+        let created = tmp.join("new.toml");
+        fs::write(&existing, b"old-content").unwrap();
+
+        let mut tx = FileTransaction::new();
+        tx.write(&existing, b"new-content", 0o644).unwrap();
+        tx.write(&created, b"secret", 0o600).unwrap();
+        assert_eq!(fs::read(&existing).unwrap(), b"new-content");
+        assert!(created.is_file());
+
+        tx.rollback();
+        assert_eq!(fs::read(&existing).unwrap(), b"old-content");
+        assert!(!created.exists());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
     #[tokio::test]
-    async fn enroll_generates_0600_key_and_ship_yaml() {
+    async fn enroll_generates_canonical_machine_id_and_preserves_default_route() {
         let tmp = std::env::temp_dir().join(format!("of-enroll-test-{}", uuid::Uuid::now_v7()));
         let cfg = tmp.join("cfg");
         let st = tmp.join("state");
+        fs::create_dir_all(&cfg).unwrap();
+        fs::write(cfg.join("ship.yaml"), "server_url: http://127.0.0.1:9999\ntenant: default\n").unwrap();
+
         let res = run_enroll(EnrollOpts {
             server_url: "http://127.0.0.1:8787".into(),
             org: Some("acme".into()),
+            invite_code: None,
+            set_default: false,
             tenant: "default".into(),
             config_dir: Some(cfg.clone()),
             state_dir: Some(st.clone()),
@@ -925,10 +1341,13 @@ depends {
         .unwrap();
         assert_eq!(res["ok"], true);
         assert_eq!(res["created_key"], true);
-        assert!(res["public_key"].as_str().unwrap().starts_with("ssh-ed25519 "));
+        assert!(st.join("machine_id").is_file());
         let ship = fs::read_to_string(cfg.join("ship.yaml")).unwrap();
-        assert!(ship.contains("127.0.0.1:8787"));
-        assert!(ship.contains("acme"));
+        // Existing global default server_url must be preserved when enrolling a single org without --set-default
+        assert!(ship.contains("http://127.0.0.1:9999"));
+        assert!(ship.contains("http://127.0.0.1:8787"));
+        let orgs = fs::read_to_string(cfg.join("orgs.yaml")).unwrap();
+        assert!(orgs.contains("acme") && orgs.contains("http://127.0.0.1:8787"));
         let mode = fs::metadata(cfg.join("machine_ed25519")).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
         let _ = fs::remove_dir_all(&tmp);

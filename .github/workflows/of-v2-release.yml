@@ -33,7 +33,22 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: refs/tags/${{ inputs.tag || github.ref_name }}
+          fetch-depth: 0
           persist-credentials: false
+
+      - name: Verify checked-out commit matches release tag
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          TAG_SHA=$(git rev-parse --verify "refs/tags/${TAG}^{commit}")
+          HEAD_SHA=$(git rev-parse HEAD)
+          if [ "$TAG_SHA" != "$HEAD_SHA" ]; then
+            echo "ERROR: HEAD (${HEAD_SHA}) does not match tag ${TAG} (${TAG_SHA})" >&2
+            exit 1
+          fi
+          echo "Verified release tag ${TAG} at commit ${HEAD_SHA}"
 
       - name: Rust Purity Audit
         run: |

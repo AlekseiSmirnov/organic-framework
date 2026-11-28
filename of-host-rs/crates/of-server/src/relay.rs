@@ -604,7 +604,7 @@ impl CoordHttpClient {
         Ok(TlsConnector::from(Arc::new(cfg)))
     }
 
-    async fn raw_request(
+    pub(crate) async fn raw_request(
         &self,
         method: &str,
         path_and_query: &str,

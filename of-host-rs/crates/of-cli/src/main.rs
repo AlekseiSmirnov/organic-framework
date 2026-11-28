@@ -58,12 +58,16 @@ enum Cmd {
         #[arg(long)]
         force: bool,
     },
-    /// Enroll this machine with a coordination server (Ed25519 identity + ship.yaml + auth check)
+    /// Enroll this machine with a coordination server (Ed25519 identity + invite redeem + route update)
     Enroll {
         #[arg(long)]
         server: String,
         #[arg(long)]
         org: Option<String>,
+        #[arg(long)]
+        invite: Option<String>,
+        #[arg(long)]
+        set_default: bool,
         #[arg(long, default_value = "default")]
         tenant: String,
         #[arg(long)]
@@ -101,6 +105,8 @@ enum Cmd {
         apply: bool,
         #[arg(long)]
         exec: bool,
+        #[arg(long)]
+        force: bool,
         #[arg(long = "dry-run")]
         dry_run: bool,
     },
@@ -132,6 +138,8 @@ enum Cmd {
         apply: bool,
         #[arg(long)]
         exec: bool,
+        #[arg(long)]
+        force: bool,
         #[arg(long = "dry-run")]
         dry_run: bool,
     },
@@ -547,6 +555,7 @@ async fn main() -> Result<()> {
                         org: org_name,
                         packages_dir: pkg_dir,
                         from_yaml,
+                        apply,
                         register,
                         force,
                         config_dir: None,
@@ -636,6 +645,8 @@ async fn main() -> Result<()> {
         Cmd::Enroll {
             server,
             org,
+            invite,
+            set_default,
             tenant,
             config_dir,
             state_dir,
@@ -644,6 +655,8 @@ async fn main() -> Result<()> {
             let out = of_server::lifecycle::run_enroll(of_server::lifecycle::EnrollOpts {
                 server_url: server,
                 org,
+                invite_code: invite,
+                set_default,
                 tenant,
                 config_dir,
                 state_dir,
@@ -669,6 +682,7 @@ async fn main() -> Result<()> {
             state_dir,
             apply,
             exec,
+            force,
             dry_run,
         } => {
             let out = of_server::lifecycle::run_lifecycle(of_server::lifecycle::LifecycleOpts {
@@ -686,6 +700,7 @@ async fn main() -> Result<()> {
                 state_dir,
                 apply: apply && !dry_run,
                 exec: exec && !dry_run,
+                force,
                 json_out: true,
             })?;
             println!("{}", serde_json::to_string_pretty(&out)?);
@@ -704,6 +719,7 @@ async fn main() -> Result<()> {
             state_dir,
             apply,
             exec,
+            force,
             dry_run,
         } => {
             let out = of_server::lifecycle::run_lifecycle(of_server::lifecycle::LifecycleOpts {
@@ -721,6 +737,7 @@ async fn main() -> Result<()> {
                 state_dir,
                 apply: apply && !dry_run,
                 exec: exec && !dry_run,
+                force,
                 json_out: true,
             })?;
             println!("{}", serde_json::to_string_pretty(&out)?);
@@ -751,6 +768,7 @@ async fn main() -> Result<()> {
                 state_dir,
                 apply: false,
                 exec: false,
+                force: false,
                 json_out,
             })?;
             if json_out {
