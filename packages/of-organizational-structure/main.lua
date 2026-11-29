@@ -30,5 +30,6 @@ module "propose-diff" { on = command "diff propose", performs = "propose" }
 module "approve-diff" { on = act "approve-diff",     performs = "approve", by = role "owner" }
 module "apply-diff"   { on = command "diff apply",   performs = "apply",   by = role "structure_keeper" }
 module "of-architecture-check" { by = skill "of-architecture-check" }
+module "of-lean-org"           { by = skill "of-lean-org" }
 
 extendable { "bind", "unbind", "propose-diff", "apply-diff" }

@@ -186,6 +186,11 @@ def render_codex_profile(
     if os.path.isfile(brief_path):
         with open(brief_path, encoding="utf-8", errors="replace") as fh:
             brief_txt = fh.read()
+        brief_bytes = len(brief_txt.encode("utf-8"))
+        if brief_bytes > 3072:
+            warnings.append(
+                f"{pos_name}: brief is {brief_bytes} bytes (>3072 B lean budget; trim to <2 KB and move procedures to Bench skills)"
+            )
 
     mem_dir = os.path.join(state_dir, "memory", org_name, pos_name)
     mem_files = list_memory_files(mem_dir)
@@ -219,6 +224,7 @@ def render_codex_profile(
         f"- organization rules: `{os.path.join(project, 'AGENTS.md')}`",
         f"- {mem_note}",
         f"- {format_doors_summary(resolved)}",
+        '- Operating hygiene: report to one owner only (no CC-broadcasts; use `of send --fyi` when no action is needed); diagnose read-only failures with read-only tools before declaring HOLD; use parallel subagents instead of spawning new peer positions.',
         '- At the end of every turn, declare your status: `of status working | waiting --on founder|<position> | idle | done [--note "..."]`.',
         "",
     ]
