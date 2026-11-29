@@ -110,6 +110,11 @@ function M.door_plan(ctx)
               source_client_config = p.source_client_config or p.kubeconfig,
               ca_pem_path = p.ca_pem_path,
               bearer_token_path = p.bearer_token_path,
+              auth_header_prefix = p.auth_header_prefix or d.auth_header_prefix,
+              headers_json_file = p.headers_json_file,
+              header_map = p.header_map,
+              token_helper_cmd = p.token_helper_cmd,
+              token_ttl_seconds = p.token_ttl_seconds,
               default = (p.default == true) or (d.default_profile == pk),
               identities = (#allowed_ids > 0) and allowed_ids or nil,
             }
@@ -121,6 +126,10 @@ function M.door_plan(ctx)
           upstream_host = d.upstream_host,
           upstream_port = d.upstream_port or 443,
           upstream_sni = d.upstream_sni or d.upstream_host,
+          use_system_roots = (d.use_system_roots == true) or nil,
+          auth_header_prefix = d.auth_header_prefix,
+          allowed_methods = (type(d.allowed_methods) == "table" and #d.allowed_methods > 0) and d.allowed_methods or nil,
+          deny_path_patterns = (type(d.deny_path_patterns) == "table" and #d.deny_path_patterns > 0) and d.deny_path_patterns or nil,
           context_name = d.context_name or d.cluster or name,
           emit_client_configs_dir = d.emit_client_configs_dir or (state_dir .. "/doors/" .. name),
           default_symlink_path = d.default_symlink_path,
@@ -214,6 +223,7 @@ function M.door_plan(ctx)
           upstream_url = d.upstream_url,
           oauth_file = d.oauth_file,
           bearer_token_file = d.bearer_token_file,
+          headers_helper_cmd = d.headers_helper_cmd,
           emit_tokens_dir = d.emit_tokens_dir or (state_dir .. "/doors/mcp/" .. name),
           default_compat_path = d.default_compat_path,
           profiles = (#profiles > 0) and profiles or nil,
@@ -407,10 +417,12 @@ function M.render_host(ctx)
       add_prot(d.write_token_path)
       add_prot(d.oauth_file)
       add_prot(d.bearer_token_file)
+      add_prot(d.headers_helper_cmd)
       for _, p in pairs(d.profiles or {}) do
         if type(p) == "table" then
           add_prot(p.source_client_config or p.kubeconfig)
           add_prot(p.bearer_token_path)
+          add_prot(p.headers_json_file)
           add_prot(p.identity_file or p.key_path)
         end
       end
