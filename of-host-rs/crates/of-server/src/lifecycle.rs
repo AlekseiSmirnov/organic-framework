@@ -1009,29 +1009,55 @@ fn collect_position_door_urls(lock: &Value, state_dir: &Path, position: &str) ->
     out
 }
 
-fn find_session_rollout(root: &Path, session_id: &str) -> Option<PathBuf> {
-    let sessions_dir = root.join("sessions");
-    if !sessions_dir.is_dir() {
-        return None;
-    }
-    let mut stack = vec![sessions_dir];
+fn collect_matching_session_files(root: &Path, subdirs: &[String], session_id: &str) -> Result<Vec<PathBuf>> {
     let mut matches = Vec::new();
-    while let Some(dir) = stack.pop() {
-        let Ok(rd) = fs::read_dir(&dir) else { continue };
-        for entry in rd.flatten() {
-            let p = entry.path();
-            if p.is_dir() {
-                stack.push(p);
-            } else if p.is_file() {
+    for sub in subdirs {
+        let base = root.join(sub);
+        let Ok(meta) = fs::symlink_metadata(&base) else { continue };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        let mut stack = vec![base];
+        while let Some(dir) = stack.pop() {
+            let Ok(rd) = fs::read_dir(&dir) else { continue };
+            for entry in rd.flatten() {
+                let p = entry.path();
+                let Ok(m) = fs::symlink_metadata(&p) else { continue };
+                if m.file_type().is_symlink() {
+                    // Never follow symlinks inside session trees.
+                    continue;
+                }
                 let name = entry.file_name().to_string_lossy().to_string();
-                if name.ends_with(".jsonl") && name.contains(session_id) {
+                if m.is_dir() {
+                    if name == session_id {
+                        // Copy all regular files inside a session-specific directory.
+                        let mut sub_stack = vec![p];
+                        while let Some(sd) = sub_stack.pop() {
+                            let Ok(srd) = fs::read_dir(&sd) else { continue };
+                            for se in srd.flatten() {
+                                let sp = se.path();
+                                let Ok(sm) = fs::symlink_metadata(&sp) else { continue };
+                                if sm.file_type().is_symlink() {
+                                    bail!("refusing to carry symlink inside session tree: {}", sp.display());
+                                }
+                                if sm.is_dir() {
+                                    sub_stack.push(sp);
+                                } else if sm.is_file() {
+                                    matches.push(sp);
+                                }
+                            }
+                        }
+                    } else {
+                        stack.push(p);
+                    }
+                } else if m.is_file() && name.ends_with(".jsonl") && name.contains(session_id) {
                     matches.push(p);
                 }
             }
         }
     }
     matches.sort();
-    matches.pop()
+    Ok(matches)
 }
 
 fn transfer_session_history(transfer: &Value, tx: &mut FileTransaction) -> Result<Option<PathBuf>> {
@@ -1051,26 +1077,48 @@ fn transfer_session_history(transfer: &Value, tx: &mut FileTransaction) -> Resul
             .and_then(|v| v.as_str())
             .ok_or_else(|| anyhow!("session_transfer missing to_home"))?,
     );
-    if let Some(existing) = find_session_rollout(&to_home, sid) {
-        return Ok(Some(existing));
+    let subdirs: Vec<String> = transfer
+        .get("search_dirs")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect::<Vec<_>>()
+        })
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| vec!["sessions".to_string()]);
+
+    let existing = collect_matching_session_files(&to_home, &subdirs, sid)?;
+    if let Some(first_existing) = existing.last() {
+        return Ok(Some(first_existing.clone()));
     }
-    let Some(src) = find_session_rollout(&from_home, sid) else {
+    let sources = collect_matching_session_files(&from_home, &subdirs, sid)?;
+    if sources.is_empty() {
         bail!(
-            "cannot carry session {sid:?} from {} to {}: rollout file not found in source or destination",
+            "cannot carry session {sid:?} from {} to {}: session files not found in source or destination",
             from_home.display(),
             to_home.display()
         );
-    };
-    let rel = src
-        .strip_prefix(&from_home)
-        .with_context(|| format!("computing relative rollout path for {}", src.display()))?;
-    let dst = to_home.join(rel);
-    let bytes = fs::read(&src)?;
-    tx.write(&dst, &bytes, 0o600)?;
-    if !dst.is_file() {
-        bail!("failed to verify transferred rollout at {}", dst.display());
     }
-    Ok(Some(dst))
+    let mut last_dst = None;
+    for src in sources {
+        let rel = src
+            .strip_prefix(&from_home)
+            .with_context(|| format!("computing relative session path for {}", src.display()))?;
+        let dst = to_home.join(rel);
+        if let Ok(dm) = fs::symlink_metadata(&dst) {
+            if dm.file_type().is_symlink() {
+                fs::remove_file(&dst)?;
+            }
+        }
+        let bytes = fs::read(&src)?;
+        tx.write(&dst, &bytes, 0o600)?;
+        if !dst.is_file() {
+            bail!("failed to verify transferred session file at {}", dst.display());
+        }
+        last_dst = Some(dst);
+    }
+    Ok(last_dst)
 }
 
 const LIVE_SNAPSHOT_MAX_AGE_SECS: f64 = 120.0;
@@ -1477,6 +1525,7 @@ pub fn run_lifecycle(opts: LifecycleOpts) -> Result<Value> {
         "terminal": opts.terminal,
         "terminal_bin": opts.terminal_bin,
         "project_dir": project.display().to_string(),
+        "state_dir": state_dir.display().to_string(),
         "home_dir": home_dir().display().to_string(),
         "brief_text": brief_text,
         "mcp_doors": door_urls,
@@ -1623,6 +1672,11 @@ pub fn run_lifecycle(opts: LifecycleOpts) -> Result<Value> {
                 cmd.args(rest);
                 if let Some(cwd_s) = plan.get("cwd").and_then(|v| v.as_str()) {
                     cmd.current_dir(expand_tilde(cwd_s));
+                }
+                if let Some(unset_arr) = plan.get("unset_env").and_then(|v| v.as_array()) {
+                    for k in unset_arr.iter().filter_map(|x| x.as_str()) {
+                        cmd.env_remove(k);
+                    }
                 }
                 if let Some(env_map) = plan.get("env").and_then(|v| v.as_object()) {
                     for (k, v) in env_map {
