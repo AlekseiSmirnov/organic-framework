@@ -238,27 +238,111 @@ function M.score(input, settings)
   }
 end
 
+-- Fast single-cluster cost breakdown (used by both M.score and incremental O(N^3) M.optimize).
+local function eval_single_cluster(members, amap, emap, high_doors, cfg)
+  local ws = cluster_hot_ws(members, amap, emap)
+  local ratio = (cfg.effective_context_tokens > 0) and (ws / cfg.effective_context_tokens) or 0
+  local ov = (ratio > 1.0) and (cfg.lambda_context * ((ratio - 1.0) ^ 2)) or 0.0
+
+  local seen_high, high_cnt = {}, 0
+  local seen_dom, dom_cnt = {}, 0
+  local seen_rel, rel_cnt = {}, 0
+  local comb_turns, comb_commits = 0, 0
+
+  for _, id in ipairs(members) do
+    local a = amap[id]
+    if a then
+      local d = a.door
+      if d and d ~= "" and high_doors[d] and not seen_high[d] then
+        seen_high[d] = true
+        high_cnt = high_cnt + 1
+      end
+      local dom = a.domain
+      if dom and dom ~= "" and not seen_dom[dom] then
+        seen_dom[dom] = true
+        dom_cnt = dom_cnt + 1
+      end
+      local rel = a.release
+      if rel and rel ~= "" and rel ~= "none" and not seen_rel[rel] then
+        seen_rel[rel] = true
+        rel_cnt = rel_cnt + 1
+      end
+      comb_turns = comb_turns + (tonumber(a.turns_7d) or 0)
+      comb_commits = comb_commits + (tonumber(a.commits_60d) or 0)
+    end
+  end
+
+  local bnd = 0.0
+  local conf = 0
+  if high_cnt > 1 then
+    bnd = bnd + cfg.lambda_door * (high_cnt - 1)
+    conf = conf + (high_cnt - 1)
+  end
+  if dom_cnt > 1 then
+    bnd = bnd + cfg.lambda_domain * (dom_cnt - 1)
+    conf = conf + (dom_cnt - 1)
+  end
+  if rel_cnt > 1 then
+    bnd = bnd + cfg.lambda_release * (rel_cnt - 1)
+  end
+
+  local seat = cfg.seat_cost
+  if comb_turns <= 2 and comb_commits < 30 then
+    seat = seat + cfg.dormant_seat_cost
+  end
+
+  return {
+    ws        = ws,
+    ratio     = ratio,
+    overload  = ov,
+    boundary  = bnd,
+    seat      = seat,
+    conflicts = conf,
+    total     = ov + bnd + seat,
+  }
+end
+
+local function cross_edge_weight(cl_a, cl_b, emap)
+  local w = 0.0
+  for _, a in ipairs(cl_a) do
+    for _, b in ipairs(cl_b) do
+      local ew = emap[edge_key(a, b)]
+      if ew then w = w + ew end
+    end
+  end
+  return w
+end
+
 -- Greedy constrained agglomerative DSM sweep from N resident atoms down to min_k.
--- External-builder clusters stay fixed while resident atoms merge along minimum-delta-J seams.
+-- Uses exact O(1) incremental delta-J per pair so 50+ atom orgs optimize well inside the Lua sandbox cap.
 function M.optimize(input, settings)
   local inp = type(input) == "table" and input or {}
   local cfg = schema.normalize_settings(settings or inp.settings)
   local amap = build_atom_map(inp.atoms)
-  local ids = schema.sorted_keys(amap)
+  local emap = build_edge_map(inp.edges)
+  local high_doors = {}
+  if type(inp.high_doors) == "table" then
+    for _, d in ipairs(inp.high_doors) do high_doors[tostring(d)] = true end
+  end
 
-  local resident_clusters = {}
+  local ids = schema.sorted_keys(amap)
+  local cur = {}
+  local cur_stats = {}
   local fixed_external = {}
+
   for _, id in ipairs(ids) do
     local a = amap[id]
     if tostring(a.cadence or "resident"):lower() == "external_builder" then
       fixed_external[#fixed_external + 1] = { atoms = { id }, cadence = "external_builder" }
     else
-      resident_clusters[#resident_clusters + 1] = { atoms = { id }, cadence = "resident" }
+      local members = { id }
+      cur[#cur + 1] = { atoms = members, cadence = "resident" }
+      cur_stats[#cur_stats + 1] = eval_single_cluster(members, amap, emap, high_doors, cfg)
     end
   end
 
-  local min_k = tonumber(inp.min_k) or math.max(2, math.floor(#resident_clusters / 3))
-  if min_k > #resident_clusters then min_k = #resident_clusters end
+  local min_k = tonumber(inp.min_k) or math.max(2, math.floor(#cur / 3))
+  if min_k > #cur then min_k = #cur end
 
   local function combine(res_cls)
     local all = {}
@@ -270,95 +354,130 @@ function M.optimize(input, settings)
   local function copy_clusters(cls)
     local out = {}
     for _, c in ipairs(cls) do
-      local atoms_copy = {}
-      for _, id in ipairs(c.atoms) do atoms_copy[#atoms_copy + 1] = id end
-      out[#out + 1] = { atoms = atoms_copy, cadence = c.cadence }
+      local ac = {}
+      for _, id in ipairs(c.atoms) do ac[#ac + 1] = id end
+      out[#out + 1] = { atoms = ac, cadence = c.cadence }
     end
     return out
   end
 
-  local frontier = {}
-  local init_score = M.score({
-    atoms      = inp.atoms,
-    edges      = inp.edges,
-    high_doors = inp.high_doors,
-    clusters   = combine(resident_clusters),
-  }, cfg)
+  -- Initial totals
+  local tot_ov, tot_bnd, tot_seat, tot_conf, max_r = 0.0, 0.0, 0.0, 0, 0.0
+  for _, st in ipairs(cur_stats) do
+    tot_ov = tot_ov + st.overload
+    tot_bnd = tot_bnd + st.boundary
+    tot_seat = tot_seat + st.seat
+    tot_conf = tot_conf + st.conflicts
+    if st.ratio > max_r then max_r = st.ratio end
+  end
+  local tot_comm = 0.0
+  local edges = type(inp.edges) == "table" and inp.edges or {}
+  for _, e in ipairs(edges) do
+    if type(e) == "table" and amap[e.a] and amap[e.b] and e.a ~= e.b then
+      tot_comm = tot_comm + cfg.lambda_comm * (tonumber(e.weight) or 0)
+    end
+  end
 
-  local best = init_score
+  local tot_j = tot_ov + tot_comm + tot_bnd + tot_seat
+  local best_j = tot_j
+  local best_clusters = copy_clusters(cur)
   local best_step = "init"
-  frontier[#frontier + 1] = {
-    K_resident = init_score.K_resident,
-    K_external = init_score.K_external,
-    J          = init_score.J,
-    overload   = init_score.overload,
-    comm       = init_score.comm,
-    boundary   = init_score.boundary,
-    seat       = init_score.seat,
-    max_ratio  = init_score.max_ratio,
-    conflicts  = init_score.conflicts,
-    step       = "init",
+
+  local frontier = {
+    {
+      K_resident = #cur,
+      K_external = #fixed_external,
+      J          = round1(tot_j),
+      overload   = round1(tot_ov),
+      comm       = round1(tot_comm),
+      boundary   = round1(tot_bnd),
+      seat       = round1(tot_seat),
+      max_ratio  = round2(max_r),
+      conflicts  = tot_conf,
+      step       = "init",
+    },
   }
 
-  local cur = copy_clusters(resident_clusters)
   while #cur > min_k do
-    local pick_score = nil
-    local pick_next = nil
-    local pick_label = ""
+    local best_delta = nil
+    local pick_i, pick_j, pick_merged, pick_st, pick_cw = nil, nil, nil, nil, 0.0
 
     for i = 1, #cur do
+      local st_i = cur_stats[i]
       for j = i + 1, #cur do
-        local cand = {}
-        for k = 1, #cur do
-          if k ~= i and k ~= j then cand[#cand + 1] = cur[k] end
-        end
+        local st_j = cur_stats[j]
         local merged = {}
         for _, id in ipairs(cur[i].atoms) do merged[#merged + 1] = id end
         for _, id in ipairs(cur[j].atoms) do merged[#merged + 1] = id end
-        table.sort(merged)
-        cand[#cand + 1] = { atoms = merged, cadence = "resident" }
-
-        local sc = M.score({
-          atoms      = inp.atoms,
-          edges      = inp.edges,
-          high_doors = inp.high_doors,
-          clusters   = combine(cand),
-        }, cfg)
-
-        if pick_score == nil or sc.J < pick_score.J then
-          pick_score = sc
-          pick_next = cand
-          pick_label = "merge(" .. table.concat(cur[i].atoms, "+") .. ", " .. table.concat(cur[j].atoms, "+") .. ")"
+        local st_m = eval_single_cluster(merged, amap, emap, high_doors, cfg)
+        local cw = cfg.lambda_comm * cross_edge_weight(cur[i].atoms, cur[j].atoms, emap)
+        local delta = (st_m.total - st_i.total - st_j.total) - cw
+        if best_delta == nil or delta < best_delta then
+          best_delta = delta
+          pick_i, pick_j = i, j
+          pick_merged = merged
+          pick_st = st_m
+          pick_cw = cw
         end
       end
     end
 
-    if pick_next == nil then break end
-    cur = pick_next
+    if pick_i == nil then break end
+    local label = "merge(" .. table.concat(cur[pick_i].atoms, "+") .. ", " .. table.concat(cur[pick_j].atoms, "+") .. ")"
+    table.sort(pick_merged)
+
+    local st_i, st_j = cur_stats[pick_i], cur_stats[pick_j]
+    tot_ov   = tot_ov   + (pick_st.overload  - st_i.overload  - st_j.overload)
+    tot_bnd  = tot_bnd  + (pick_st.boundary  - st_i.boundary  - st_j.boundary)
+    tot_seat = tot_seat + (pick_st.seat      - st_i.seat      - st_j.seat)
+    tot_conf = tot_conf + (pick_st.conflicts - st_i.conflicts - st_j.conflicts)
+    tot_comm = tot_comm - pick_cw
+    tot_j    = tot_ov + tot_comm + tot_bnd + tot_seat
+
+    -- Replace pick_i with merged and remove pick_j
+    cur[pick_i] = { atoms = pick_merged, cadence = "resident" }
+    cur_stats[pick_i] = pick_st
+    table.remove(cur, pick_j)
+    table.remove(cur_stats, pick_j)
+
+    max_r = 0.0
+    for _, st in ipairs(cur_stats) do
+      if st.ratio > max_r then max_r = st.ratio end
+    end
+
     frontier[#frontier + 1] = {
-      K_resident = pick_score.K_resident,
-      K_external = pick_score.K_external,
-      J          = pick_score.J,
-      overload   = pick_score.overload,
-      comm       = pick_score.comm,
-      boundary   = pick_score.boundary,
-      seat       = pick_score.seat,
-      max_ratio  = pick_score.max_ratio,
-      conflicts  = pick_score.conflicts,
-      step       = pick_label,
+      K_resident = #cur,
+      K_external = #fixed_external,
+      J          = round1(tot_j),
+      overload   = round1(tot_ov),
+      comm       = round1(tot_comm),
+      boundary   = round1(tot_bnd),
+      seat       = round1(tot_seat),
+      max_ratio  = round2(max_r),
+      conflicts  = tot_conf,
+      step       = label,
     }
-    if pick_score.J < best.J then
-      best = pick_score
-      best_step = pick_label
+
+    if tot_j < best_j then
+      best_j = tot_j
+      best_clusters = copy_clusters(cur)
+      best_step = label
     end
   end
 
+  local opt_full = M.score({
+    atoms      = inp.atoms,
+    edges      = inp.edges,
+    high_doors = inp.high_doors,
+    clusters   = combine(best_clusters),
+  }, cfg)
+
   return {
-    optimal_K_resident = best.K_resident,
-    optimal_K_external = best.K_external,
-    optimal_J          = best.J,
+    optimal_K_resident = opt_full.K_resident,
+    optimal_K_external = opt_full.K_external,
+    optimal_J          = opt_full.J,
     optimal_step       = best_step,
-    optimal            = best,
+    optimal            = opt_full,
     frontier           = frontier,
   }
 end

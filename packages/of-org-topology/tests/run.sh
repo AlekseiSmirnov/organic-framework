@@ -13,7 +13,7 @@ trap 'rm -rf "$TMP"' EXIT
 "$OF_RS" init --project "$TMP" --org acme-commerce --packages-dir "$PKG_DIR" --apply >/dev/null
 # Add optional companion package `of-org-topology` to Benchfile and re-lock
 if ! grep -q '"of-org-topology"' "$TMP/Benchfile"; then
-  printf '\nuse "of-org-topology"\n' >> "$TMP/Benchfile"
+  printf '\nbench "of-org-topology"\n' >> "$TMP/Benchfile"
 fi
 "$OF_RS" bench install --project "$TMP" >/dev/null
 "$OF_RS" bench check --project "$TMP" >/dev/null
