@@ -212,19 +212,20 @@ class Store(unittest.TestCase):
         day = of_spend.periods(DOCS, self.conn, T0 + 3 * H, now, by="day", now=now, here="H-here")  # day 1 whole
         self.assertEqual([p["start"] for p in day["periods"]], [T0, T0 + 86400])
         d1, d2 = day["periods"]
-        self.assertEqual(d1["total"]["cost_usd"], 4.0)
-        self.assertEqual(d1["accounts"], {"/h/.claude-a": {"fresh": 1_000_000, "cost_usd": 4.0, "responses": 1,
-                                                          "outside_fresh": 0, "outside_runs": 0, "input": 1_000_000,
-                                                          "output": 0, "cache_read": 0, "cache_write": 0,
-                                                          "max_context": 1_000_000, "cache_read_m": 0.0,
-                                                          "cache_write_m": 0.0, "max_context_k": 1000.0}})
-        self.assertEqual(d1["machines"]["here"]["accounts"]["/h/.claude-a"]["positions"]["acme/acme_a"]["cost_usd"], 4.0)
-        self.assertEqual(d1["works"]["acme/w-retry"]["cost_usd"], 4.0)
-        self.assertEqual(d1["goals"]["acme/g-orders"]["cost_usd"], 4.0)          # a work's spend counts to its goal
-        self.assertEqual(d2["accounts"]["/h/.claude-b"]["cost_usd"], 4.0)
-        self.assertEqual(d2["positions"]["acme/acme_b"]["cost_usd"], 1.0)   # Sonnet's price
+        self.assertEqual((d1["total"]["list_cost_usd"], d1["total"]["cost_usd"]), (4.0, 0.0))
+        self.assertEqual(d1["accounts"], {"/h/.claude-a": {
+            "fresh": 1_000_000, "cost_usd": 0.0, "api_cost_usd": 0.0, "list_cost_usd": 4.0,
+            "subscription_list_usd": 0.0, "subscription_usd": 0.0, "subscription_unpriced_list_usd": 0.0,
+            "unknown_list_usd": 4.0, "responses": 1, "outside_fresh": 0, "outside_runs": 0, "input": 1_000_000,
+            "output": 0, "cache_read": 0, "cache_write": 0, "max_context": 1_000_000, "cache_read_m": 0.0,
+            "cache_write_m": 0.0, "max_context_k": 1000.0}})
+        self.assertEqual(d1["machines"]["here"]["accounts"]["/h/.claude-a"]["positions"]["acme/acme_a"]["list_cost_usd"], 4.0)
+        self.assertEqual(d1["works"]["acme/w-retry"]["list_cost_usd"], 4.0)
+        self.assertEqual(d1["goals"]["acme/g-orders"]["list_cost_usd"], 4.0)          # a work's spend counts to its goal
+        self.assertEqual(d2["accounts"]["/h/.claude-b"]["list_cost_usd"], 4.0)
+        self.assertEqual(d2["positions"]["acme/acme_b"]["list_cost_usd"], 1.0)   # Sonnet's price
         self.assertEqual(d2["positions"]["(no position)"]["responses"], 1)
-        self.assertEqual(day["positions"]["acme/acme_a"]["cost_usd"], 8.0)
+        self.assertEqual(day["positions"]["acme/acme_a"]["list_cost_usd"], 8.0)
         self.assertEqual(day["total"]["responses"], 4)
         hour = of_spend.periods(DOCS, self.conn, T0 + 86400, T0 + 86400 + 7 * H, by="hour", now=now, here="H-here")
         self.assertEqual([(p["start"] - T0 - 86400) // H for p in hour["periods"]], [5, 6])
@@ -232,11 +233,11 @@ class Store(unittest.TestCase):
         only = of_spend.periods(DOCS, self.conn, T0, now, by="day", org="acme", now=now, here="H-here")
         self.assertNotIn("(no position)", only["positions"])                 # one organization's positions only
         text = of_spend.render_periods(day, top=1)
-        self.assertIn("2026-11-01 (part)  $4", text)                          # asked from 03:00
-        self.assertIn("2026-11-02  $5", text)
-        self.assertIn("  here  $5", text)
-        self.assertIn("    /h/.claude-b $4: acme_a $4", text)
-        self.assertIn("by account, all machines: /h/.claude-a $5, /h/.claude-b $4", text)
+        self.assertIn("2026-11-01 (part)  list $4", text)                     # asked from 03:00
+        self.assertIn("2026-11-02  list $5", text)
+        self.assertIn("  here  list $5", text)
+        self.assertIn("    /h/.claude-b list $4: acme_a list $4", text)
+        self.assertIn("by account, all machines: /h/.claude-a list $5, /h/.claude-b list $4", text)
 
     def test_context_is_a_maximum_across_responses_and_machines(self):
         now = T0 + 5 * H
@@ -265,8 +266,8 @@ class Store(unittest.TestCase):
         self.assertEqual(period["works"]["acme/w-retry"]["cache_read_per_response"], 800_000)
         text = of_spend.render_periods(out)
         self.assertIn("cache read 2.4M  cache write 0.25M  max context 1515k", text)
-        self.assertIn("    /h/.claude-a $1: acme_a $1 (500k read/resp)", text)        # this machine's position
-        self.assertIn("acme_a $1 (1,400k read/resp)", text)                         # the other machine's v2 row
+        self.assertIn("    /h/.claude-a list $1: acme_a list $1 (500k read/resp)", text)   # this machine's position
+        self.assertIn("acme_a list $1 (1,400k read/resp)", text)                           # the other machine's v2 row
 
     def test_a_carried_sessions_history_counts_on_the_machine_it_was_spent_on(self):
         """2026-11-22: the agent host's store read the moved sessions' laptop turns again. Each response counts on the
@@ -288,10 +289,10 @@ class Store(unittest.TestCase):
         self.rec("S1", "m2", T0 + 11 * H, inp=1_000_000, out=0)         # spent on the host
         of_spend.ingest(self.conn, now)
         here = of_spend.periods(DOCS, self.conn, T0, now, by="day", now=now, here="H-here")
-        self.assertEqual(here["total"]["cost_usd"], 4.0)
+        self.assertEqual(here["total"]["list_cost_usd"], 4.0)
         host = of_spend.periods(DOCS, self.conn, T0, now, by="day", now=now, here="H-host")
-        self.assertEqual(host["total"]["cost_usd"], 4.0)                # the host's store: only its own
-        self.assertEqual(of_spend.compute(DOCS, self.conn, now=now, here="H-host")["total"]["cost_usd"], 4.0)
+        self.assertEqual(host["total"]["list_cost_usd"], 4.0)                # the host's store: only its own
+        self.assertEqual(of_spend.compute(DOCS, self.conn, now=now, here="H-host")["total"]["list_cost_usd"], 4.0)
 
     def test_each_machine_reports_its_hours_and_the_others_show_them(self):
         """The founder, 2026-11-22, prompt 01a204f4-e8e2: the day and hour views missed the agent host's spend."""
@@ -305,22 +306,23 @@ class Store(unittest.TestCase):
         self.assertEqual(of_spend.emit_hours(DOCS, self.conn, now, here="H-here", emit=emit), 1)
         (kind, pl, kw), = sent
         self.assertEqual((kind, kw, pl["hour"]), ("spend_hours", {"org": "acme"}, T0 + 2 * 86400))
-        self.assertEqual(pl["v"], 2)
+        self.assertEqual(pl["v"], 3)
         self.assertEqual(pl["rows"], [["/h/.claude-a", "acme_a", None, None, 1_001_000, 4.009, 1, 0, 0,
-                                      20_000, 1_000, 1_021_000]])
+                                      20_000, 1_000, 1_021_000, "unknown", 0.0]])
         self.assertEqual(of_spend.emit_hours(DOCS, self.conn, now + 60, here="H-here", emit=emit), 0)  # 15 minutes
         self.assertEqual(of_spend.emit_hours(DOCS, self.conn, now + 1000, here="H-here", emit=emit), 0)  # no change
-        # another machine's two reports of the same hour: the latest counts
+        # another machine's two reports of the same hour: the latest counts (v1 row has unknown billing, never cash API)
         for t, cost in ((now, 9.0), (now + 600, 2.0)):
             self.ev(t, "of.spend_hours", None, None, {"v": 1, "hour": T0 + 2 * 86400, "machine": "host-b",
                                                       "rows": [["~/.claude-b", "acme_b", None, None, 10, cost, 3, 0, 0]]},
                     host="H-host", host_name="host-b")
         out = of_spend.periods(DOCS, self.conn, T0 + 2 * 86400, now + 3600, by="hour", now=now + 700, here="H-here")
         self.assertEqual(out["reported"], ["host-b"])
-        self.assertEqual(out["machines"]["host-b"]["accounts"]["~/.claude-b"]["positions"]["acme/acme_b"]["cost_usd"], 2.0)
-        self.assertEqual(out["machines"]["here"]["accounts"]["/h/.claude-a"]["positions"]["acme/acme_a"]["cost_usd"],
+        self.assertEqual(out["machines"]["host-b"]["accounts"]["~/.claude-b"]["positions"]["acme/acme_b"]["list_cost_usd"], 2.0)
+        self.assertEqual(out["machines"]["host-b"]["accounts"]["~/.claude-b"]["positions"]["acme/acme_b"]["api_cost_usd"], 0.0)
+        self.assertEqual(out["machines"]["here"]["accounts"]["/h/.claude-a"]["positions"]["acme/acme_a"]["list_cost_usd"],
                          4.009)
-        self.assertEqual(out["positions"]["acme/acme_b"]["cost_usd"], 2.0)
+        self.assertEqual(out["positions"]["acme/acme_b"]["list_cost_usd"], 2.0)
         period, = out["periods"]
         self.assertTrue(out["partial_tokens"])
         self.assertTrue(period["partial_tokens"])
@@ -387,10 +389,10 @@ class Store(unittest.TestCase):
         self.rec("S7", "m2", T0 + 2 * H, inp=1_000_000, out=0)
         of_spend.ingest(self.conn, now)
         out = of_spend.periods(docs, self.conn, T0, now, by="day", now=now)
-        self.assertEqual({k: v["cost_usd"] for k, v in out["positions"].items()}, {"acme/acme_a": 4.0, "beta/acme_a": 4.0})
-        self.assertEqual({k: v["cost_usd"] for k, v in out["periods"][0]["works"].items()},
+        self.assertEqual({k: v["list_cost_usd"] for k, v in out["positions"].items()}, {"acme/acme_a": 4.0, "beta/acme_a": 4.0})
+        self.assertEqual({k: v["list_cost_usd"] for k, v in out["periods"][0]["works"].items()},
                          {"acme/w-retry": 4.0, "beta/w-retry": 4.0})
-        self.assertIn("acme/acme_a $4", of_spend.render_periods(out))       # one name in two: both named in full
+        self.assertIn("acme/acme_a list $4", of_spend.render_periods(out))       # one name in two: both named in full
 
     def test_end_to_end_with_a_declaration_and_the_cache(self):
         now = T0 + 2 * 86400
@@ -465,6 +467,123 @@ class Store(unittest.TestCase):
         self.ev(T0 + 6 * H, "of.hook", "S1", "acme_a")  # only what came since is read
         self.assertEqual(of_spend.advance_events(self.conn)[0], 1)
         self.assertEqual([g for g in of_spend.owner_groups(self.conn) if g[0] == "S1"][0][3], 4)  # two hooks, the declaration, the new one
+
+    def test_flat_rate_subscription_reports_zero_api_spend_and_no_phantom_dollars(self):
+        """Flat-rate subscriptions (Claude Max/Ultra/Pro) must never be reported as API-rate cash spend."""
+        now = T0 + 2 * 86400
+        self.ev(T0 + H, "of.hook", "S1", "acme_a")
+        self.ev(T0 + H, "of.state_declared", "S1", "acme_a", {"work": "w-retry"})
+        self.ev(T0 + H, "of.hook", "S2", "acme_b")
+        self.ev(T0 + H, "of.state_declared", "S2", "acme_b", {"work": "w-x"})
+        # $4 list-price equivalent on w-retry, $12 on w-x (both on flat-rate subscription account a)
+        self.rec("S1", "m1", T0 + 2 * H, inp=1_000_000, out=0, acct="a")
+        self.rec("S2", "m2", T0 + 2 * H, inp=3_000_000, out=0, acct="a")
+        of_spend.ingest(self.conn, now)
+        sub_billing = lambda d: {"billing": "subscription", "plan": "Ultra", "tier": "default_claude_max_20x",
+                                 "monthly_usd": None}  # noqa: E731
+        out = of_spend.compute(DOCS, self.conn, now=now, here="H-here", billing_fn=sub_billing)
+        self.assertEqual(out["v"], 2)
+        self.assertEqual(out["billing"]["mode"], "subscription")
+        self.assertEqual(out["total"]["api_cost_usd"], 0.0)
+        self.assertEqual(out["total"]["cost_usd"], 0.0)
+        self.assertEqual(out["total"]["list_cost_usd"], 16.0)
+        self.assertEqual(out["total"]["subscription_list_usd"], 16.0)
+        g_orders = out["orgs"]["acme"]["goals"]["g-orders"]["total"]
+        self.assertEqual((g_orders["cost_usd"], g_orders["api_cost_usd"], g_orders["list_cost_usd"]), (0.0, 0.0, 4.0))
+        text = of_spend.render(out)
+        self.assertIn("flat subscriptions; $0 API spend", text)
+        self.assertIn("25.0% sub", text)
+        self.assertIn("list $", text)
+        # Period view also never presents list price as bare cash spend
+        day = of_spend.periods(DOCS, self.conn, T0, now, by="day", now=now, here="H-here", billing_fn=sub_billing)
+        self.assertEqual(day["total"]["api_cost_usd"], 0.0)
+        self.assertEqual(day["total"]["cost_usd"], 0.0)
+        self.assertEqual(day["total"]["list_cost_usd"], 16.0)
+        ptext = of_spend.render_periods(day)
+        self.assertIn("flat subscriptions", ptext.lower())
+        self.assertIn("list $16", ptext)
+
+    def test_priced_subscription_allocates_flat_monthly_fee_proportionally(self):
+        """When monthly_usd is configured on a subscription account, its real monthly fee is allocated pro-rata."""
+        now = T0 + 2 * 86400
+        self.ev(T0 + H, "of.hook", "S1", "acme_a")
+        self.ev(T0 + H, "of.state_declared", "S1", "acme_a", {"work": "w-retry"})
+        self.ev(T0 + H, "of.hook", "S2", "acme_b")
+        self.ev(T0 + H, "of.state_declared", "S2", "acme_b", {"work": "w-x"})
+        self.rec("S1", "m1", T0 + 2 * H, inp=1_000_000, out=0, acct="a")  # $4 list (25%)
+        self.rec("S2", "m2", T0 + 2 * H, inp=3_000_000, out=0, acct="a")  # $12 list (75%)
+        of_spend.ingest(self.conn, now)
+        priced = lambda d: {"billing": "subscription", "plan": "Ultra", "tier": "default_claude_max_20x",
+                            "monthly_usd": 200.0}  # noqa: E731
+        out = of_spend.compute(DOCS, self.conn, now=now, here="H-here", billing_fn=priced)
+        self.assertTrue(out["billing"]["all_subscriptions_priced"])
+        self.assertEqual(out["billing"]["subscription_monthly_usd"], 200.0)
+        self.assertEqual(out["total"]["api_cost_usd"], 0.0)
+        self.assertEqual(out["total"]["subscription_usd"], 200.0)
+        self.assertEqual(out["total"]["cost_usd"], 200.0)
+        self.assertEqual(out["orgs"]["acme"]["goals"]["g-orders"]["total"]["subscription_usd"], 50.0)
+        self.assertEqual(out["orgs"]["acme"]["goals"]["g-cost"]["total"]["subscription_usd"], 150.0)
+        self.assertEqual(out["orgs"]["acme"]["goals"]["g-root"]["total"]["cost_usd"], 200.0)
+        text = of_spend.render(out)
+        self.assertIn("$200/mo", text)
+        self.assertRegex(text, r"\$\s+50\.00 sub")
+
+    def test_api_and_mixed_accounts_separate_real_api_spend_from_subscriptions(self):
+        """Real pay-per-token API accounts keep exact API dollar spend; mixed fleets never conflate the two."""
+        now = T0 + 2 * 86400
+        self.ev(T0 + H, "of.hook", "S1", "acme_a")
+        self.ev(T0 + H, "of.state_declared", "S1", "acme_a", {"work": "w-retry"})
+        self.ev(T0 + H, "of.hook", "S2", "acme_b")
+        self.ev(T0 + H, "of.state_declared", "S2", "acme_b", {"work": "w-x"})
+        self.rec("S1", "m1", T0 + 2 * H, inp=1_000_000, out=0, acct="a")  # $4 on API account
+        self.rec("S2", "m2", T0 + 2 * H, inp=3_000_000, out=0, acct="b")  # $12 list on subscription account
+        of_spend.ingest(self.conn, now)
+        mixed = lambda d: ({"billing": "api", "plan": "API", "tier": None, "monthly_usd": None}
+                           if d.endswith("-a") else
+                           {"billing": "subscription", "plan": "Ultra", "tier": "default_claude_max_20x",
+                            "monthly_usd": None})  # noqa: E731
+        out = of_spend.compute(DOCS, self.conn, now=now, here="H-here", billing_fn=mixed)
+        self.assertEqual(out["billing"]["mode"], "mixed")
+        self.assertEqual(out["total"]["api_cost_usd"], 4.0)
+        self.assertEqual(out["total"]["cost_usd"], 4.0)
+        self.assertEqual(out["total"]["list_cost_usd"], 16.0)
+        self.assertEqual(out["total"]["subscription_list_usd"], 12.0)
+        g_orders = out["orgs"]["acme"]["goals"]["g-orders"]["total"]
+        g_cost = out["orgs"]["acme"]["goals"]["g-cost"]["total"]
+        self.assertEqual((g_orders["api_cost_usd"], g_orders["cost_usd"]), (4.0, 4.0))
+        self.assertEqual((g_cost["api_cost_usd"], g_cost["cost_usd"], g_cost["subscription_list_usd"]), (0.0, 0.0, 12.0))
+        self.assertEqual(of_spend.format_node(g_orders, out["billing"], out["total"]), "$4 API, 1.0M fresh tokens")
+        self.assertIn("flat subscription; $12 API list equiv",
+                      of_spend.format_node(g_cost, out["billing"], out["total"]))
+
+    def test_account_billing_detects_subscription_api_override_and_unknown(self):
+        import of_capacity
+        import of_accounts
+        import of_events
+        saved_cfg = of_events.CONFIG_DIR
+        try:
+            home = os.path.join(self.tmp.name, "home")
+            of_events.CONFIG_DIR = os.path.join(self.tmp.name, "cfg")
+            for name in (".claude-sub", ".claude-api", ".claude-override", ".claude-empty"):
+                os.makedirs(os.path.join(home, name))
+            with open(os.path.join(home, ".claude-sub", ".claude.json"), "w") as fh:
+                json.dump({"oauthAccount": {"billingType": "stripe_subscription", "organizationType": "claude_max",
+                                            "planDisplayName": "Ultra",
+                                            "organizationRateLimitTier": "default_claude_max_20x"}}, fh)
+            with open(os.path.join(home, ".claude-api", ".claude.json"), "w") as fh:
+                json.dump({"oauthAccount": {"billingType": "stripe_api", "organizationType": "api"}}, fh)
+            of_accounts.save([{"name": "override", "config_dir": "~/.claude-override", "billing": "api"},
+                              {"name": "sub", "config_dir": "~/.claude-sub", "monthly_usd": 200}])
+            b_sub = of_capacity.account_billing(os.path.join(home, ".claude-sub"), home=home)
+            self.assertEqual((b_sub["billing"], b_sub["plan"], b_sub["monthly_usd"]), ("subscription", "Ultra", 200.0))
+            b_api = of_capacity.account_billing(os.path.join(home, ".claude-api"), home=home)
+            self.assertEqual(b_api["billing"], "api")
+            b_ovr = of_capacity.account_billing(os.path.join(home, ".claude-override"), home=home)
+            self.assertEqual(b_ovr["billing"], "api")
+            b_unk = of_capacity.account_billing(os.path.join(home, ".claude-empty"), home=home)
+            self.assertEqual(b_unk["billing"], "unknown")
+        finally:
+            of_events.CONFIG_DIR = saved_cfg
 
 
 class Locked(unittest.TestCase):

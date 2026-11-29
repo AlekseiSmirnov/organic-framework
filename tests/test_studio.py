@@ -2328,11 +2328,17 @@ class LoopTest(unittest.TestCase):
         self.assertNotIn("not the target", card + table)                        # tied by to_target: no drift mark
         self.assertIn("change_objective</b>: p99_ms · names 0e9f8a7b as the owner's yes, which does not count", card)
         self.assertIn("the owner&#x27;s measure, decided 0a1b2c3d", table)
-        # a money line and the goal's spend are readings beside the cost
+        # a money line and the goal's spend/usage are readings beside the cost (legacy v1 without billing never claims cash spend)
         own = dict(self.OWN, target=dict(self.OWN["target"], money="USD per day"))
         card, _ = self.html(self.card(spec=own, resolve=self.YES),
                             spend={"goals": {"g-speed": {"cost_usd": 1234.4, "fresh": 2.5e6, "responses": 9}}})
-        self.assertIn("Money: USD per day · the goal g-speed spent $1,234 this month (2.5M fresh tokens).", card)
+        self.assertIn("Money: USD per day · the goal g-speed used 2.5M fresh tokens ($1,234 API list equiv; billing unknown) this month.", card)
+        # API-billed goal shows actual API spend
+        card_api, _ = self.html(self.card(spec=own, resolve=self.YES),
+                                spend={"billing": {"mode": "api"},
+                                       "goals": {"g-speed": {"cost_usd": 1234.4, "api_cost_usd": 1234.4,
+                                                             "list_cost_usd": 1234.4, "fresh": 2.5e6, "responses": 9}}})
+        self.assertIn("Money: USD per day · the goal g-speed spent $1,234 API, 2.5M fresh tokens this month.", card_api)
         # drift on the owner's measure asks to tie the metric or for the owner's yes, never for a price
         card, table = self.html(self.card(spec=dict(self.OWN, measures=[{"name": "latency_p50_ms"}]), resolve=self.YES))
         self.assertIn("tie the metric to the target, or get the owner's yes on a new measure", card)
@@ -2784,9 +2790,10 @@ class GoalTreeTest(unittest.TestCase):
                 self.assertIsNone(of_studio.goal_spend(d))
         with mock.patch.object(of_studio, "works_of", return_value=self.works()), mock.patch.object(of_spend, "load", return_value=sums):
             html = of_studio.view_goals(d)
-        # this month's spend per node, a reading: no budget, share or forecast (docs/registry.md, Goals, "Spend per goal")
-        for want in ("<th>Spend this month</th>", "$1,234<div class=\"src\">2.5M fresh tokens", "$7<div", "$0</td>",
-                     "Spend this month (2026-11"):
+        # this month's spend/usage per node, a reading: no budget, share or forecast (docs/registry.md, Goals, "Spend per goal")
+        # Legacy v1 sums (no billing metadata) never claim API list prices as bare cash spend.
+        for want in ("<th>Usage this month</th>", "2.5M fresh<div class=\"src\">$1,234 list equiv", "$7 list equiv", ">0</td>",
+                     "Usage this month (2026-11"):
             self.assertIn(want, html)
         self.assertNotIn("99,999", html)
         self.assertNotIn("budget</", html)
@@ -2829,11 +2836,74 @@ class GoalTreeTest(unittest.TestCase):
                              "measure: orders a day; target 300", "4 open of 5 works; doers bot_operator, bot_search, k8s_keeper, "
                              "1 open ask (1 on an owner); 4 progress marks in 7 d", "! active under a goal that is achieved or dropped",
                              "Works with no goal: 2 open (w-loose, w-ghost)", "now no metric",
-                             "spend this month: $1,234, 2.5M fresh tokens", "spend this month: $7, 4k fresh tokens"):
+                             "usage this month: 2.5M fresh tokens ($1,234 API list equiv; billing unknown)",
+                             "usage this month: 4k fresh tokens ($7 API list equiv; billing unknown)"):
                     self.assertIn(want, out)
         with mock.patch.object(of_studio, "works_of", return_value=[]):
             d.full = dict(d.full, goals={}, conditions={})
             self.assertIn("No goals in this organization", of_studio.view_goals(d))
+
+    def test_subscription_goals_never_display_phantom_api_dollar_spend(self):
+        import contextlib
+        import io
+        from unittest import mock
+        import of_spend
+        import of_studio_cli
+        import of_works
+        now = of_model.epoch(self.NOW)
+        d = of_studio.Data.__new__(of_studio.Data)
+        d.orgs, d.org, d.now, d.rows, d.unit = ["acme"], "acme", now, [], None
+        d.full = self.doc()
+        d.a, d.b = now - 7 * 86400, now
+        d.compute(of_model.build(self.doc(), [], at=now, org="acme", rev="x", window_h=168), None)
+        d.owner = dict(d.owner, agent_hours_waited=0.5)
+        sub_sums = {
+            "v": 2, "month": "2026-11", "computed_at": now, "complete": True,
+            "billing": {"mode": "subscription", "subscription_accounts": 7, "api_accounts": 0, "unknown_accounts": 0,
+                        "subscription_priced_accounts": 0, "subscription_monthly_usd": None,
+                        "all_subscriptions_priced": False},
+            "total": {"fresh": 3_000_000_000, "cost_usd": 0.0, "api_cost_usd": 0.0, "list_cost_usd": 80000.0,
+                      "subscription_list_usd": 80000.0, "subscription_usd": 0.0, "subscription_unpriced_list_usd": 80000.0,
+                      "unknown_list_usd": 0.0, "responses": 1000, "outside_fresh": 0, "outside_runs": 0},
+            "orgs": {"acme": {
+                "goals": {"g-rev": {"total": {"fresh": 926_000_000, "cost_usd": 0.0, "api_cost_usd": 0.0,
+                                              "list_cost_usd": 20000.0, "subscription_list_usd": 20000.0,
+                                              "subscription_usd": 0.0, "subscription_unpriced_list_usd": 20000.0,
+                                              "unknown_list_usd": 0.0, "responses": 500,
+                                              "outside_fresh": 16_200_000, "outside_runs": 108}}},
+                "conditions": {"c-asks": {"total": {"fresh": 4000, "cost_usd": 0.0, "api_cost_usd": 0.0,
+                                                    "list_cost_usd": 8.0, "subscription_list_usd": 8.0,
+                                                    "subscription_usd": 0.0, "subscription_unpriced_list_usd": 8.0,
+                                                    "unknown_list_usd": 0.0, "responses": 1,
+                                                    "outside_fresh": 0, "outside_runs": 0}}}}}}
+        t = of_works.goal_tree(d.full, self.works())
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), mock.patch.object(of_spend, "load", return_value=sub_sums):
+            of_studio_cli._goal_tree_out(d, t, False)
+        out = buf.getvalue()
+        self.assertNotIn("spend this month: $20,000", out)
+        self.assertIn("usage this month: 926.0M fresh tokens (+ 16.2M outside), 25.0% of sub usage "
+                      "(flat subscription; $20,000 API list equiv)", out)
+        with mock.patch.object(of_studio, "works_of", return_value=self.works()), \
+                mock.patch.object(of_spend, "load", return_value=sub_sums):
+            html = of_studio.view_goals(d)
+        self.assertIn("<th>Usage this month</th>", html)
+        self.assertIn("926.0M fresh", html)
+        self.assertIn("$20,000 list equiv", html)
+        self.assertNotIn('<td class="num">$20,000', html)
+        # Priced subscriptions show real allocated seat share
+        priced = dict(sub_sums, billing=dict(sub_sums["billing"], subscription_priced_accounts=7,
+                                             subscription_monthly_usd=1400.0, all_subscriptions_priced=True))
+        priced["orgs"] = {"acme": {
+            "goals": {"g-rev": {"total": dict(sub_sums["orgs"]["acme"]["goals"]["g-rev"]["total"],
+                                              cost_usd=350.0, subscription_usd=350.0,
+                                              subscription_unpriced_list_usd=0.0)}},
+            "conditions": {}}}
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), mock.patch.object(of_spend, "load", return_value=priced):
+            of_studio_cli._goal_tree_out(d, t, False)
+        self.assertIn("spend this month: $350 sub share, 926.0M fresh tokens (+ 16.2M outside) "
+                      "($20,000 API list equiv)", buf.getvalue())
 
 
 class EscalationsFromCacheTest(unittest.TestCase):

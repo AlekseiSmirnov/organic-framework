@@ -25,10 +25,11 @@ Basis: the founder, through `of_conductor` (msg 01a1cc5f), about 20:48Z, transla
 
 ## 2. Part A: accounts without shell customization
 
-1. **`~/.config/of/accounts.yaml`** lists the machine's accounts: name, config folder and an optional label.
+1. **`~/.config/of/accounts.yaml`** lists the machine's accounts: name, config folder, an optional label, and optional billing metadata (`billing: subscription|api` and `monthly_usd` for a flat monthly seat fee).
    - Every reader of accounts goes through `config_dirs()`, and `config_dirs()` reads this file.
    - With no file, discovery works as today, so an existing machine keeps working unchanged.
    - `of account adopt` writes the file from what it finds.
+   - When `billing` is omitted, `of_capacity.account_billing()` detects flat-rate subscriptions vs pay-per-token API accounts from each account's non-secret `oauthAccount` profile fields (`billingType`, `organizationType`, `organizationRateLimitTier`, `subscriptionCreatedAt`) and `capacity.yaml` `tiers:`.
 2. **`of account add <name>`** creates the folder (mode 700) and adds the entry. It then files one owner task: in a plain terminal, open Claude Code on that account, log in, and accept the Bypass Permissions warning. Only the owner does this.
    - **`of account list`** shows each account's email, login state, week and 5-hour use, and the positions on it. The login check is the probe.
    - **`of account remove <name>`** takes the account out of spawn and the balancer and never deletes the folder.

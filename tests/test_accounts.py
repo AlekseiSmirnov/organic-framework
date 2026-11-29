@@ -155,6 +155,19 @@ class Accounts(unittest.TestCase):
             self.assertIsNotNone(cyr.search(b))
             self.assertNotIn("{", a + b)
 
+    def test_billing_and_monthly_usd_roundtrip_and_validate(self):
+        of_accounts.add("sub1", home=self.home, logged_in=True, billing="subscription", monthly_usd=200,
+                        log=lambda m: None)
+        of_accounts.add("api1", home=self.home, logged_in=True, billing="api", log=lambda m: None)
+        by_name = {e["name"]: e for e in of_accounts.load()}
+        self.assertEqual((by_name["sub1"]["billing"], by_name["sub1"]["monthly_usd"]), ("subscription", 200.0))
+        self.assertEqual(by_name["api1"]["billing"], "api")
+        self.assertNotIn("monthly_usd", by_name["api1"])
+        with self.assertRaises(of_accounts.AccountError):
+            of_accounts.add("bad1", home=self.home, logged_in=True, billing="free", log=lambda m: None)
+        with self.assertRaises(of_accounts.AccountError):
+            of_accounts.add("bad2", home=self.home, logged_in=True, monthly_usd=-10, log=lambda m: None)
+
 
 class OfClaude(unittest.TestCase):
     def setUp(self):

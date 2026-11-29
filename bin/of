@@ -8692,7 +8692,7 @@ def cmd_capacity(args):
         import of_spend
         want = args.month or time.strftime("%Y-%m", time.gmtime())
         out = None if args.fresh else of_spend.load()
-        if out is None or out.get("month") != want:
+        if out is None or out.get("month") != want or out.get("v") != of_spend.SUMS_VERSION:
             import of_store
             import of_tools
             conn = of_store.connect()

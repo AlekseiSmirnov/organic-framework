@@ -87,6 +87,63 @@ def account_of(d, home=None):
         return None
 
 
+_API_BILLING_TOKENS = ("api", "console", "payg", "usage", "credit", "prepaid")
+_SUB_ORG_TYPES = ("pro", "max", "ultra", "team", "enterprise")
+
+
+def account_billing(d, home=None, policy=None, accounts=None):
+    """Billing model for a Claude config dir (no secrets): {billing: 'subscription'|'api'|'unknown', plan, tier,
+    monthly_usd}. Explicit `billing` and `monthly_usd` in accounts.yaml win; otherwise read from the profile's
+    non-secret `oauthAccount` fields (`billingType`, `organizationType`, `organizationRateLimitTier`,
+    `subscriptionCreatedAt`) and capacity.yaml `tiers:`."""
+    import of_accounts
+    norm = of_accounts.expand(d, home)
+    billing, monthly_usd = None, None
+    for e in of_accounts.entries(home) if accounts is None else accounts:
+        if isinstance(e, dict) and e.get("config_dir") and of_accounts.expand(e["config_dir"], home) == norm:
+            b = str(e.get("billing") or "").strip().lower()
+            if b in of_accounts.BILLING_KINDS:
+                billing = b
+            m = e.get("monthly_usd")
+            if isinstance(m, (int, float)) and not isinstance(m, bool) and m >= 0:
+                monthly_usd = float(m)
+            break
+    try:
+        with open(account_file(norm, home)) as fh:
+            oa = json.load(fh).get("oauthAccount") or {}
+    except Exception:
+        oa = {}
+    plan = oa.get("planDisplayName") or oa.get("organizationType") or None
+    tier = oa.get("organizationRateLimitTier") or None
+    if billing is None:
+        bt = str(oa.get("billingType") or "").lower()
+        ot = str(oa.get("organizationType") or "").lower()
+        rt = str(tier or "").lower()
+        if "subscription" in bt:
+            billing = "subscription"
+        elif bt and any(tok in bt for tok in _API_BILLING_TOKENS):
+            billing = "api"
+        elif ot in ("api", "console", "api_console"):
+            billing = "api"
+        elif ot.startswith("claude_") or ot in _SUB_ORG_TYPES:
+            billing = "subscription"
+        elif rt.startswith("default_claude_") or rt in TIER_WEEK_USD:
+            billing = "subscription"
+        elif oa.get("subscriptionCreatedAt"):
+            billing = "subscription"
+    if billing is None or tier is None:
+        pol = load_policy() if policy is None else policy
+        tiers = pol.get("tiers") or {}
+        if isinstance(tiers, dict):
+            norm_tiers = {of_accounts.expand(k, home): v for k, v in tiers.items() if isinstance(k, str)}
+            pol_tier = norm_tiers.get(norm)
+            if pol_tier:
+                tier = tier or pol_tier
+                if billing is None and (str(pol_tier).startswith("default_claude_") or pol_tier in TIER_WEEK_USD):
+                    billing = "subscription"
+    return {"billing": billing or "unknown", "plan": plan, "tier": tier, "monthly_usd": monthly_usd}
+
+
 # --------------------------------------------------------------- sessions
 
 def _alive(pid):

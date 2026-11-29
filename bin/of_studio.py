@@ -2130,14 +2130,21 @@ def _not_observed(c, k=10):
 
 def _money_reading(d, w, t):
     """On the owner's measure (docs/registry.md, Works; RFC 0005 §4.2): the target's money line, if any, and the spend
-    this month of the goal the work serves, both readings beside the cost; nothing waits on them, and no money is no
-    mark."""
+    or usage this month of the goal the work serves, both readings beside the cost; nothing waits on them, and no money
+    is no mark."""
     parts = [f'Money: {e(_money_line(t))}' if t.get("money") else "No money line given"]
     gid = w.get("goal")
     sp = goal_spend(d) if gid and getattr(d, "org", None) else None
     tot = ((sp or {}).get("goals") or {}).get(gid) if gid else None
-    if tot and tot.get("responses"):
-        parts.append(f'the goal {e(gid)} spent ${tot["cost_usd"]:,.0f} this month ({tokens(tot["fresh"])} fresh tokens)')
+    if tot and (tot.get("responses") or tot.get("outside_runs")):
+        try:
+            import of_spend
+            summary = of_spend.format_node(tot, sp.get("billing"), sp.get("total"))
+            verb = "spent" if of_spend.has_cash_spend(sp.get("billing")) else "used"
+        except ImportError:
+            summary = f'{tokens(tot.get("fresh"))} fresh tokens (${tot.get("cost_usd", 0):,.0f} API list equiv; billing unknown)'
+            verb = "used"
+        parts.append(f'the goal {e(gid)} {verb} {e(summary)} this month')
     return (f'<p>{" · ".join(parts)}.</p><p class="legend">The owner decided this measure ({e(t["decided"])}): money and '
             'cost are reported here, never asked of the owner as the measure\'s justification. The plateau question and every '
             'gate on an act stay the owner\'s (RFC 0005 §4.2).</p>')
@@ -2253,10 +2260,10 @@ def _names(xs, n=6):
 
 
 def goal_spend(d):
-    """This month's spend per goal and condition of the page's organization, as a reading (docs/registry.md, Goals,
-    "Spend per goal"): {month, computed_at, complete, goals: {id: total}, conditions: {id: total}}, each total
-    {fresh, cost_usd, responses} from of_spend.load(), the sums the listener writes (of_capacity). No budget, no share
-    and no forecast. None when no sums are written, they are of another month than the page's, or of_spend is absent."""
+    """This month's spend/usage per goal and condition of the page's organization, as a reading (docs/registry.md,
+    Goals, "Spend per goal"): {month, computed_at, complete, billing, total, goals: {id: total}, conditions: {id: total}}
+    from of_spend.load(), the sums the listener writes (of_capacity). No budget, no share cap and no forecast. None when
+    no sums are written, they are of another month than the page's, or of_spend is absent."""
     try:
         import of_spend
     except ImportError:   # of-server's image carries no of_spend
@@ -2268,6 +2275,7 @@ def goal_spend(d):
     o = (out.get("orgs") or {}).get(d.org) or {}
     pick = lambda m: {k: x.get("total") for k, x in (m or {}).items() if isinstance(x, dict) and x.get("total")}
     return {"month": month, "computed_at": out.get("computed_at"), "complete": out.get("complete", True),
+            "billing": out.get("billing"), "total": out.get("total"),
             "goals": pick(o.get("goals")), "conditions": pick(o.get("conditions"))}
 
 
@@ -2276,13 +2284,53 @@ def tokens(n):
     return f"{n / 1e9:.2f}B" if n >= 1e9 else f"{n / 1e6:.1f}M" if n >= 1e6 else f"{n / 1e3:.0f}k" if n >= 1e3 else str(int(n))
 
 
+def _spend_col_title(sp):
+    try:
+        import of_spend
+        return "Spend this month" if sp and of_spend.has_cash_spend(sp.get("billing")) else "Usage this month"
+    except ImportError:
+        return "Usage this month"
+
+
 def _spend_cell(sp, kind, nid):
     if sp is None:
         return '<td class="num"><span class="na">–</span></td>'
     t = (sp.get(kind) or {}).get(nid)
-    if not t or not t.get("responses"):
-        return '<td class="num">$0</td>'
-    return (f'<td class="num">${t["cost_usd"]:,.0f}<div class="src">{tokens(t["fresh"])} fresh tokens</div></td>')
+    billing = sp.get("billing") or {}
+    if not t or (not t.get("responses") and not t.get("outside_runs")):
+        return '<td class="num">$0</td>' if billing.get("mode") == "api" else '<td class="num">0</td>'
+    try:
+        import of_spend
+        u = of_spend._unpack_node(t)
+        share = of_spend._pct_share(u["subscription_list_usd"],
+                                    float((sp.get("total") or {}).get("subscription_list_usd") or 0.0))
+    except ImportError:
+        u = {"fresh": int(t.get("fresh") or 0), "outside_fresh": int(t.get("outside_fresh") or 0),
+             "api_cost_usd": 0.0, "list_cost_usd": float(t.get("cost_usd") or 0.0),
+             "subscription_list_usd": 0.0, "subscription_usd": 0.0, "subscription_unpriced_list_usd": 0.0,
+             "unknown_list_usd": float(t.get("cost_usd") or 0.0)}
+        share = None
+    fresh_s = tokens(u["fresh"])
+    out_part = f' + {tokens(u["outside_fresh"])} out' if u["outside_fresh"] else ""
+    api_usd, list_usd = u["api_cost_usd"], u["list_cost_usd"]
+    sub_list, sub_usd, sub_unpriced = u["subscription_list_usd"], u["subscription_usd"], u["subscription_unpriced_list_usd"]
+    unk_list = u["unknown_list_usd"]
+    if api_usd > 0 and sub_list == 0 and unk_list == 0 and not u["outside_fresh"]:
+        return f'<td class="num">${api_usd:,.0f} API<div class="src">{fresh_s} fresh tokens</div></td>'
+    if api_usd == 0 and unk_list == 0 and (sub_list > 0 or u["outside_fresh"]):
+        if sub_usd > 0 and sub_unpriced == 0:
+            return (f'<td class="num">${sub_usd:,.0f} sub<div class="src">{fresh_s} fresh{out_part} · '
+                    f'${list_usd:,.0f} list equiv</div></td>')
+        if sub_list > 0:
+            sub_tag = f'{share} sub · ' if share else 'flat sub · '
+            return (f'<td class="num">{fresh_s} fresh<div class="src">{sub_tag}${list_usd:,.0f} list equiv'
+                    f'{out_part}</div></td>')
+        return f'<td class="num">{tokens(u["outside_fresh"])} out<div class="src">flat sub</div></td>'
+    if api_usd > 0:
+        extra = f' + ${sub_usd:,.0f} sub' if sub_usd > 0 else (f' + {share} sub' if share else '')
+        return (f'<td class="num">${api_usd:,.0f} API{extra}<div class="src">{fresh_s} fresh{out_part} · '
+                f'${list_usd:,.0f} list equiv</div></td>')
+    return f'<td class="num">{fresh_s} fresh<div class="src">${list_usd:,.0f} list equiv</div></td>'
 
 
 def _rollup_cells(r, now):
@@ -2355,9 +2403,10 @@ def _conditions_html(d, conds, compact=False):
         else:
             rows.append(f'<tr class="{cls}"><td>{name}</td>{measure}<td>{e(c["owner"])}</td>{_rollup_cells(c["rollup"], d.now)}'
                         f'{_spend_cell(getattr(d, "_goal_spend", None), "conditions", c["id"])}</tr>')
-    head = ('<th>Condition</th><th>Measure · level · now</th><th>Works</th><th>Spend this month</th>' if compact else
+    col = _spend_col_title(getattr(d, "_goal_spend", None))
+    head = (f'<th>Condition</th><th>Measure · level · now</th><th>Works</th><th>{col}</th>' if compact else
             '<th>Condition</th><th>Measure · level · now</th><th>Owner</th><th>Open works</th><th>Doers</th><th>Open asks</th><th>Progress</th>'
-            '<th>Spend this month</th>')
+            f'<th>{col}</th>')
     return (f'<div class="scroll"><table class="conditions"><thead><tr>{head}</tr></thead><tbody>' + "".join(rows) + "</tbody></table></div>")
 
 
@@ -2370,8 +2419,27 @@ def _spend_note(sp):
         return ('<p class="note">Spend this month: no sums for this month yet (the listener writes them; '
                 '<code>of capacity spend --fresh</code> computes them now).</p>')
     when = time.strftime("%Y-%m-%d %H:%MZ", time.gmtime(sp.get("computed_at") or 0))
-    return (f'<p class="note">Spend this month ({e(sp["month"])}, to {when}): the list cost of the responses of each goal\'s '
-            'branch and fresh tokens, a reading with no budget (docs/registry.md, Goals, "Spend per goal").'
+    billing = sp.get("billing") or {}
+    mode = billing.get("mode")
+    if mode == "api":
+        body = (f'Spend this month ({e(sp["month"])}, to {when}): billed API spend and fresh tokens of each goal\'s '
+                'branch, a reading with no budget (docs/registry.md, Goals, "Spend per goal").')
+    elif mode == "subscription" and billing.get("all_subscriptions_priced"):
+        body = (f'Spend this month ({e(sp["month"])}, to {when}): allocated share of flat-rate monthly subscriptions '
+                f'(${billing["subscription_monthly_usd"]:,.0f}/mo; $0 API), with API list-price equivalent shown beside it.')
+    elif mode == "subscription":
+        body = (f'Usage this month ({e(sp["month"])}, to {when}): fresh tokens and share of flat-rate subscriptions '
+                '($0 API spend); API list-price equivalent is shown as a workload weight, not cash spend.')
+    elif mode == "mixed" and (billing.get("api_accounts") or billing.get("subscription_priced_accounts")):
+        body = (f'Spend this month ({e(sp["month"])}, to {when}): billed API spend plus flat-rate subscription usage '
+                '(API list-price equivalent shown beside it).')
+    elif mode == "mixed":
+        body = (f'Usage this month ({e(sp["month"])}, to {when}): flat-rate subscriptions and accounts with unknown '
+                'billing ($0 verified API spend); API list-price equivalent is shown as a workload weight.')
+    else:
+        body = (f'Usage this month ({e(sp["month"])}, to {when}): fresh tokens and API list-price equivalent of each '
+                'goal\'s branch (account billing unknown; not cash spend; docs/registry.md, Goals, "Spend per goal").')
+    return (f'<p class="note">{body}'
             + ("" if sp.get("complete", True) else " The month is still being read, so it is low.") + '</p>')
 
 
@@ -2418,10 +2486,11 @@ def view_goals(d):
     tree = []
     for r in t["roots"]:
         _goal_rows(d, r, tree)
+    col = _spend_col_title(sp)
     tree_html = ('<h2 class="lead">Goals <span class="sub">in rank order; each goal adds up the works of its whole branch; '
                  'its doers are derived from its works, never written</span></h2><div class="scroll"><table class="goals"><thead><tr>'
                  '<th>Goal</th><th>Measure · target</th><th>Owner</th><th>Open works</th><th>Doers</th><th>Open asks</th>'
-                 '<th>Progress</th><th>Spend this month</th></tr></thead><tbody>' + "".join(tree) + '</tbody></table></div>'
+                 f'<th>Progress</th><th>{col}</th></tr></thead><tbody>' + "".join(tree) + '</tbody></table></div>'
                  + _spend_note(sp)) if tree else \
         '<p class="note">No goals in the registry yet; the conditions stand alone.</p>'
     side = (f'<h2 class="lead">Conditions <span class="sub">held at their level while the goals are pursued; '

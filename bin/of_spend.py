@@ -36,6 +36,7 @@ import time
 import of_events
 
 VERSION = "3"                 # rebuild the view from the first record when its columns change
+SUMS_VERSION = 2              # goal-spend.json schema version (v2 separates API cash spend from flat subscriptions)
 TICK_BUDGET_S = 20            # the listener's share per tick while the view catches up
 REFRESH_S = 1800              # the sums are recomputed at most this often by the listener
 DECLARING = ("of.state_declared",)  # `of status --work` only: an ask about a work is not the work being done (PR 86)
@@ -310,9 +311,13 @@ def segments(spans, decl, start, end):
 # ------------------------------------------------------------------ the sums
 
 
-SUM_ZERO = {"fresh": 0, "cost_usd": 0.0, "responses": 0, "outside_fresh": 0, "outside_runs": 0,
+SUM_ZERO = {"fresh": 0, "cost_usd": 0.0, "api_cost_usd": 0.0, "list_cost_usd": 0.0, "subscription_list_usd": 0.0,
+            "subscription_usd": 0.0, "subscription_unpriced_list_usd": 0.0, "unknown_list_usd": 0.0,
+            "responses": 0, "outside_fresh": 0, "outside_runs": 0,
             "input": 0, "output": 0, "cache_read": 0, "cache_write": 0}
-RESPONSE_KEYS = ("fresh", "cost_usd", "responses", "input", "output", "cache_read", "cache_write", "max_context")
+USD_KEYS = {"cost_usd", "api_cost_usd", "list_cost_usd", "subscription_list_usd", "subscription_usd",
+            "subscription_unpriced_list_usd", "unknown_list_usd"}
+RESPONSE_KEYS = ("fresh", "list_cost_usd", "responses", "input", "output", "cache_read", "cache_write", "max_context")
 RESPONSE_SQL = ("SUM(fresh), SUM(cost), count(*), SUM(input), SUM(output), SUM(cache_read), SUM(cache_write), "
                 "MAX(context)")
 
@@ -324,6 +329,11 @@ def _zero():
 def _add(a, b):
     for k, v in SUM_ZERO.items():
         a[k] = a.get(k, v) + (b.get(k) or v)
+    # Backward compatibility for minimal dicts carrying only `cost_usd` (e.g. unit tests calling summarize() directly).
+    if "list_cost_usd" not in b and b.get("cost_usd"):
+        a["list_cost_usd"] = a.get("list_cost_usd", 0.0) + b["cost_usd"]
+        if not any(k in b for k in ("api_cost_usd", "subscription_list_usd", "unknown_list_usd")):
+            a["api_cost_usd"] = a.get("api_cost_usd", 0.0) + b["cost_usd"]
     context = b.get("max_context")
     if context is not None:
         prior = a.get("max_context")
@@ -331,6 +341,90 @@ def _add(a, b):
     if b.get("partial_tokens"):
         a["partial_tokens"] = True
     return a
+
+
+def _billing_resolver(billing_fn=None):
+    """Cached config_dir -> {billing, plan, tier, monthly_usd} lookup, loading accounts and policy once."""
+    cache = {}
+    if billing_fn is None:
+        import of_accounts
+        import of_capacity
+        accts = of_accounts.entries()
+        pol = of_capacity.load_policy()
+        billing_fn = lambda d: of_capacity.account_billing(d, policy=pol, accounts=accts)  # noqa: E731
+
+    def resolve(d):
+        if d not in cache:
+            info = billing_fn(d) if d else None
+            cache[d] = dict(info) if isinstance(info, dict) else {"billing": "unknown", "plan": None, "tier": None,
+                                                                  "monthly_usd": None}
+        return cache[d]
+    return resolve
+
+
+def _billed_sums(raw, info, sub_usd=0.0):
+    """Build a full sum dict from raw SQL aggregates (`RESPONSE_KEYS`) and account billing metadata."""
+    b = (info or {}).get("billing") or "unknown"
+    list_usd = float(raw.get("list_cost_usd") or 0.0)
+    api_usd = list_usd if b == "api" else 0.0
+    sub_list = list_usd if b == "subscription" else 0.0
+    sub_alloc = float(sub_usd or 0.0) if b == "subscription" else 0.0
+    sub_unpriced = sub_list if b == "subscription" and (info or {}).get("monthly_usd") is None else 0.0
+    unk_list = list_usd if b == "unknown" else 0.0
+    s = _zero()
+    s.update({
+        "fresh": int(raw.get("fresh") or 0),
+        "list_cost_usd": list_usd,
+        "api_cost_usd": api_usd,
+        "subscription_list_usd": sub_list,
+        "subscription_usd": sub_alloc,
+        "subscription_unpriced_list_usd": sub_unpriced,
+        "unknown_list_usd": unk_list,
+        "cost_usd": api_usd + sub_alloc,
+        "responses": int(raw.get("responses") or 0),
+        "input": int(raw.get("input") or 0),
+        "output": int(raw.get("output") or 0),
+        "cache_read": int(raw.get("cache_read") or 0),
+        "cache_write": int(raw.get("cache_write") or 0),
+        "max_context": raw.get("max_context"),
+    })
+    return s
+
+
+def _billing_summary(acct_infos, outside_runs_count=0):
+    """Top-level billing summary from active accounts ({short_dir: {billing, monthly_usd, ...}})."""
+    sub = [a for a in acct_infos.values() if a.get("billing") == "subscription"]
+    api = [a for a in acct_infos.values() if a.get("billing") == "api"]
+    unk = [a for a in acct_infos.values() if a.get("billing") not in ("subscription", "api")]
+    priced = [a for a in sub if a.get("monthly_usd") is not None]
+    has_sub = bool(sub) or bool(outside_runs_count)
+    if api and (has_sub or unk):
+        mode = "mixed"
+    elif api:
+        mode = "api"
+    elif has_sub and unk:
+        mode = "mixed"
+    elif has_sub:
+        mode = "subscription"
+    elif unk:
+        mode = "unknown"
+    else:
+        mode = "none"
+    all_priced = bool(sub) and len(priced) == len(sub)
+    monthly = round(sum(a["monthly_usd"] for a in priced), 2) if priced else None
+    return {"mode": mode, "subscription_accounts": len(sub), "api_accounts": len(api), "unknown_accounts": len(unk),
+            "subscription_priced_accounts": len(priced), "subscription_monthly_usd": monthly,
+            "all_subscriptions_priced": all_priced}
+
+
+def _weight(s):
+    """Workload weight for ordering and attribution-method shares: API list equiv, else cost_usd, else tokens."""
+    if not isinstance(s, dict):
+        return 0.0
+    w = s.get("list_cost_usd")
+    if w is None:
+        w = s.get("cost_usd") or 0.0
+    return float(w)
 
 
 SUBAGENT_EVENT = "of.subagent_run"
@@ -383,7 +477,7 @@ def outside_runs(conn, canon, decl, start, end):
 
 def _round(x):
     if isinstance(x, dict):
-        return {k: (round(v, 4) if k == "cost_usd" else _round(v)) for k, v in x.items()}
+        return {k: (round(v, 4) if k in USD_KEYS and isinstance(v, (int, float)) else _round(v)) for k, v in x.items()}
     return x
 
 
@@ -457,7 +551,7 @@ def summarize(seg_sums, docs, start, end, now, totals=None):
     total_all = _zero()
     for org, pos, work, s in seg_sums:
         _add(total_all, s)
-    return _round({"v": 1, "month": _month_name(start), "from": start, "to": end, "computed_at": now,
+    return _round({"v": SUMS_VERSION, "month": _month_name(start), "from": start, "to": end, "computed_at": now,
                    "elapsed": elapsed, "total": total_all, "unowned": unowned, "orgs": orgs, **(totals or {})})
 
 
@@ -581,32 +675,70 @@ def advance(conn, now, budget_s=TICK_BUDGET_S):
     return a and b
 
 
-def compute(docs, conn, month=None, now=None, here=None):
+def compute(docs, conn, month=None, now=None, here=None, billing_fn=None):
     """The month's attribution and sums from view_spend_month and the event store (`conn`: the store): this machine's
-    own spend, a carried session's history left to the machine it was spent on (away_spans)."""
+    own spend, a carried session's history left to the machine it was spent on (away_spans), separating billed API spend
+    from flat-rate subscriptions (and allocating configured monthly seat fees proportionally when set)."""
+    import of_capacity
     now = now or time.time()
     start, end = month_bounds(month, now)
     conn.executescript(MONTH_DDL)
     spans, decl = _store_inputs(docs, conn)
     away = away_spans(carry_restores(conn, now), here or of_events.machine_id())
+    resolve = _billing_resolver(billing_fn)
     seen = set(spans)
-    seg_sums = []
+    raw_segs = []
+    acct_totals = {}
+    sql_seg = (f"SELECT config_dir, {RESPONSE_SQL} FROM view_spend_month "
+               "WHERE session_id = ? AND epoch >= ? AND epoch < ? GROUP BY config_dir")
     for sid, a, b, org, pos, work in segments(spans, decl, start, end):
         for x, y in counted_parts(a, b, away.get(sid)):
-            row = conn.execute(f"SELECT {RESPONSE_SQL} FROM view_spend_month "
-                               "WHERE session_id = ? AND epoch >= ? AND epoch < ?", (sid, x, y)).fetchone()
-            sums = dict(zip(RESPONSE_KEYS, row))
-            if sums["responses"]:
-                seg_sums.append((org, pos, work, sums))
+            for cd, *row in conn.execute(sql_seg, (sid, x, y)):
+                raw = dict(zip(RESPONSE_KEYS, row))
+                if raw["responses"]:
+                    raw_segs.append((org, pos, work, cd, raw))
+                    tot = acct_totals.setdefault(cd, {"list_cost_usd": 0.0, "fresh": 0, "responses": 0})
+                    tot["list_cost_usd"] += float(raw["list_cost_usd"] or 0.0)
+                    tot["fresh"] += int(raw["fresh"] or 0)
+                    tot["responses"] += int(raw["responses"] or 0)
     ph = ",".join("?" * len(seen)) or "''"
-    row = conn.execute(f"SELECT {RESPONSE_SQL} FROM view_spend_month "
-                       f"WHERE epoch >= ? AND epoch < ? AND session_id NOT IN ({ph})",
-                       [start, end] + sorted(seen)).fetchone()
-    sums = dict(zip(RESPONSE_KEYS, row))
-    if sums["responses"]:
-        seg_sums.append((None, None, None, sums))
+    sql_unowned = (f"SELECT config_dir, {RESPONSE_SQL} FROM view_spend_month "
+                   f"WHERE epoch >= ? AND epoch < ? AND session_id NOT IN ({ph}) GROUP BY config_dir")
+    for cd, *row in conn.execute(sql_unowned, [start, end] + sorted(seen)):
+        raw = dict(zip(RESPONSE_KEYS, row))
+        if raw["responses"]:
+            raw_segs.append((None, None, None, cd, raw))
+            tot = acct_totals.setdefault(cd, {"list_cost_usd": 0.0, "fresh": 0, "responses": 0})
+            tot["list_cost_usd"] += float(raw["list_cost_usd"] or 0.0)
+            tot["fresh"] += int(raw["fresh"] or 0)
+            tot["responses"] += int(raw["responses"] or 0)
+    seg_sums = []
+    accounts = {}
+    for cd, tot in acct_totals.items():
+        info = resolve(cd)
+        key = of_capacity.short(cd) if cd else "?"
+        b = info["billing"]
+        m = info.get("monthly_usd")
+        accounts[key] = {"billing": b, "plan": info.get("plan"), "tier": info.get("tier"), "monthly_usd": m,
+                         "fresh": tot["fresh"], "responses": tot["responses"],
+                         "list_cost_usd": tot["list_cost_usd"],
+                         "api_cost_usd": tot["list_cost_usd"] if b == "api" else 0.0,
+                         "subscription_usd": m if b == "subscription" and m is not None else 0.0}
+    for org, pos, work, cd, raw in raw_segs:
+        info = resolve(cd)
+        sub_usd = 0.0
+        if info["billing"] == "subscription" and info.get("monthly_usd") is not None:
+            tot = acct_totals[cd]
+            if tot["list_cost_usd"] > 0:
+                sub_usd = info["monthly_usd"] * (float(raw["list_cost_usd"] or 0.0) / tot["list_cost_usd"])
+            elif tot["fresh"] > 0:
+                sub_usd = info["monthly_usd"] * (int(raw["fresh"] or 0) / tot["fresh"])
+        seg_sums.append((org, pos, work, _billed_sums(raw, info, sub_usd=sub_usd)))
     segs, by = outside_runs(conn, canon_map(docs), decl, start, end)
-    out = summarize(seg_sums + segs, docs, start, end, now, totals={"outside": by})
+    out_runs = sum(s["outside_runs"] for _, _, _, s in segs)
+    billing = _billing_summary(accounts, outside_runs_count=out_runs)
+    out = summarize(seg_sums + segs, docs, start, end, now,
+                    totals={"outside": by, "accounts": accounts, "billing": billing})
     out["complete"] = _meta(conn, "spend_month_caught_up") == "1"
     return out
 
@@ -685,14 +817,16 @@ def _target(docs, o, pos, work):
     return None, (target if kind == "goal" else None)
 
 
-def _cells(docs, conn, since, until, step, here):
-    """{(period, account, org, position, work, goal): sums} of this machine's own responses in [since, until), per
-    period of `step` seconds from `since`: the month's attribution, the carried history left to its machine
-    (away_spans), the sessions no position held under position None, the runs on other harnesses with account None."""
+def _cells(docs, conn, since, until, step, here, billing_fn=None):
+    """({(period, account, org, position, work, goal): sums}, {account: billing_info}) of this machine's own responses
+    in [since, until), per period of `step` seconds from `since`: the month's attribution, the carried history left to
+    its machine (away_spans), the sessions no position held under position None, the runs on other harnesses with
+    account None."""
     import of_capacity
     spans, decl = _store_inputs(docs, conn)
     away = away_spans(carry_restores(conn, until), here)
-    cells = {}
+    resolve = _billing_resolver(billing_fn)
+    cells, acct_info = {}, {}
 
     def put(k, acct, o, pos, work, goal, s):
         _add(cells.setdefault((int(k), acct, o, pos, work, goal), _zero()), s)
@@ -703,13 +837,19 @@ def _cells(docs, conn, since, until, step, here):
         w, g = _target(docs, o, pos, work)
         for x, y in counted_parts(a, b, away.get(sid)):
             for k, cd, *row in conn.execute(sql, (since, step, sid, x, y)):
-                put(k, of_capacity.short(cd) if cd else "?", o, pos, w, g, dict(zip(RESPONSE_KEYS, row)))
+                acct = of_capacity.short(cd) if cd else "?"
+                info = resolve(cd)
+                acct_info[acct] = info
+                put(k, acct, o, pos, w, g, _billed_sums(dict(zip(RESPONSE_KEYS, row)), info))
     seen = sorted(spans)
     ph = ",".join("?" * len(seen)) or "''"
     for k, cd, *row in conn.execute(
             select + f"WHERE epoch >= ? AND epoch < ? AND session_id NOT IN ({ph}) GROUP BY 1, 2",
             [since, step, since, until] + seen):
-        put(k, of_capacity.short(cd) if cd else "?", None, None, None, None, dict(zip(RESPONSE_KEYS, row)))
+        acct = of_capacity.short(cd) if cd else "?"
+        info = resolve(cd)
+        acct_info[acct] = info
+        put(k, acct, None, None, None, None, _billed_sums(dict(zip(RESPONSE_KEYS, row)), info))
     canon = canon_map(docs)
     k = 0
     while since + k * step < until:  # the runs on other harnesses: their tokens, no list cost (flat plans)
@@ -718,7 +858,7 @@ def _cells(docs, conn, since, until, step, here):
             w, g = _target(docs, o, pos, work) if o else (None, None)
             put(k, None, o, pos, w, g, s)
         k += 1
-    return cells
+    return cells, acct_info
 
 
 def machine_name(conn, host):
@@ -735,7 +875,7 @@ HOURS_EVENT = "of.spend_hours"
 HOURS_EVERY_S = 900        # a machine reports its changed hours at most this often
 HOURS_LATE = 3             # the last hours are compared again: a long turn's records reach the store at its end
 HOURS_BACK_S = 30 * 86400  # a machine's first report goes back as far as the coordination feed keeps (of_coord)
-HOUR_SUM_KEYS = ("fresh", "cost_usd", "responses", "outside_fresh", "outside_runs", "cache_read", "cache_write",
+HOUR_SUM_KEYS = ("fresh", "list_cost_usd", "responses", "outside_fresh", "outside_runs", "cache_read", "cache_write",
                  "max_context")
 
 
@@ -756,7 +896,7 @@ def remote_hours(conn, here, since, until):
     return [(m, hour, o, rows) for (_, o, hour), (m, rows) in sorted(latest.items(), key=lambda x: x[0][2])]
 
 
-def emit_hours(docs, conn, now, here=None, emit=None):
+def emit_hours(docs, conn, now, here=None, emit=None, billing_fn=None):
     """Report this machine's hours to the organization's other machines: one of.spend_hours per organization and
     hour that changed since the last report. Shared through the coordination feed, so `of capacity spend --by` on
     any machine shows every machine's spend (the founder, 2026-11-22, prompt 01a204f4-e8e2: "of capacity spend --by
@@ -778,13 +918,17 @@ def emit_hours(docs, conn, now, here=None, emit=None):
     lo = max(lo, kept_from(now))   # nothing before the view keeps
     lo -= lo % 3600
     by = {}
-    for (k, acct, o, pos, work, goal), s in _cells(docs, conn, lo, hour + 3600, 3600, here).items():
+    cells, acct_info = _cells(docs, conn, lo, hour + 3600, 3600, here, billing_fn=billing_fn)
+    for (k, acct, o, pos, work, goal), s in cells.items():
         if o:
-            # Keep v1's order: account, position, work, goal, fresh, cost_usd, responses, outside_fresh, outside_runs.
-            # Append cache_read, cache_write, max_context so older readers still get the original fields.
+            # Keep v1/v2's order: account, position, work, goal, fresh, list_cost_usd, responses, outside_fresh,
+            # outside_runs, cache_read, cache_write, max_context. Append billing kind and api_cost_usd in v3 so
+            # older readers (including diagnose rules on indices 1, 6, 9, 11) keep working unchanged.
+            b_kind = "subscription" if acct is None else (acct_info.get(acct) or {}).get("billing", "unknown")
             by.setdefault((lo + k * 3600, o), []).append(
-                [acct, pos, work, goal, s["fresh"], round(s["cost_usd"], 4), s["responses"], s["outside_fresh"],
-                 s["outside_runs"], s["cache_read"], s["cache_write"], s["max_context"]])
+                [acct, pos, work, goal, s["fresh"], round(s["list_cost_usd"], 4), s["responses"], s["outside_fresh"],
+                 s["outside_runs"], s["cache_read"], s["cache_write"], s["max_context"], b_kind,
+                 round(s["api_cost_usd"], 4)])
     conn.execute("CREATE TABLE IF NOT EXISTS view_spend_hours_sent (hour REAL, org TEXT, digest TEXT, "
                  "PRIMARY KEY (hour, org))")
     for h, o in conn.execute("SELECT hour, org FROM view_spend_hours_sent WHERE hour >= ? AND hour <= ? AND digest != ?",
@@ -797,7 +941,7 @@ def emit_hours(docs, conn, now, here=None, emit=None):
         was = conn.execute("SELECT digest FROM view_spend_hours_sent WHERE hour = ? AND org = ?", (h, o)).fetchone()
         if was and was[0] == digest:
             continue
-        (emit or of_events.emit)("spend_hours", {"v": 2, "hour": h, "machine": socket.gethostname(), "rows": rows},
+        (emit or of_events.emit)("spend_hours", {"v": 3, "hour": h, "machine": socket.gethostname(), "rows": rows},
                                  org=o)
         conn.execute("INSERT OR REPLACE INTO view_spend_hours_sent VALUES (?, ?, ?)", (h, o, digest))
         sent += 1
@@ -885,7 +1029,7 @@ def _period_readings(tree):
             _period_reading(row, per_response=group in ("positions", "works"))
 
 
-def periods(docs, conn, since, until, by="day", org=None, now=None, here=None):
+def periods(docs, conn, since, until, by="day", org=None, now=None, here=None, billing_fn=None):
     """Spend per day or hour (UTC) in [since, until), from the same attributed responses as the month's sums: each
     period's total, by machine, then account, then position, and by account, position, work and goal over all machines
     (a work's spend counts to its goal; no sub-goal roll-up here). This machine's own responses come from its store,
@@ -900,9 +1044,13 @@ def periods(docs, conn, since, until, by="day", org=None, now=None, here=None):
     conn.executescript(MONTH_DDL)
     cells = {}
     mine = machine_name(conn, here)
-    for (k, acct, o, pos, work, goal), s in _cells(docs, conn, since, until, step, here).items():
+    local_cells, local_acct_info = _cells(docs, conn, since, until, step, here, billing_fn=billing_fn)
+    acct_infos = {}
+    for (k, acct, o, pos, work, goal), s in local_cells.items():
         if not org or o == org:
             _add(cells.setdefault((k, mine, acct, o, pos, work, goal), _zero()), s)
+            if acct and acct in local_acct_info:
+                acct_infos[acct] = local_acct_info[acct]
     reported = set()
     for m, hour, o, rows in remote_hours(conn, here, since, until):
         if org and o != org:
@@ -912,9 +1060,31 @@ def periods(docs, conn, since, until, by="day", org=None, now=None, here=None):
             if not isinstance(r, list) or len(r) < 9:
                 continue
             acct, pos, work, goal, *values = r
-            sums = dict(zip(HOUR_SUM_KEYS, values))
+            raw = dict(zip(HOUR_SUM_KEYS, values))
+            b_kind = values[8] if len(values) >= 9 and values[8] in ("subscription", "api", "unknown") else (
+                "subscription" if acct is None else "unknown")
+            list_usd = float(raw.get("list_cost_usd") or 0.0)
+            api_usd = float(values[9] or 0.0) if len(values) >= 10 else (list_usd if b_kind == "api" else 0.0)
+            sums = _zero()
+            sums.update({
+                "fresh": int(raw.get("fresh") or 0),
+                "list_cost_usd": list_usd,
+                "api_cost_usd": api_usd,
+                "subscription_list_usd": list_usd if b_kind == "subscription" and acct is not None else 0.0,
+                "subscription_unpriced_list_usd": list_usd if b_kind == "subscription" and acct is not None else 0.0,
+                "unknown_list_usd": list_usd if b_kind == "unknown" and acct is not None else 0.0,
+                "cost_usd": api_usd,
+                "responses": int(raw.get("responses") or 0),
+                "outside_fresh": int(raw.get("outside_fresh") or 0),
+                "outside_runs": int(raw.get("outside_runs") or 0),
+                "cache_read": int(raw.get("cache_read") or 0),
+                "cache_write": int(raw.get("cache_write") or 0),
+                "max_context": raw.get("max_context"),
+            })
             if len(values) < len(HOUR_SUM_KEYS):
                 sums["partial_tokens"] = True  # v1 had no cache totals or context maximum
+            if acct:
+                acct_infos.setdefault(f"{m}:{acct}", {"billing": b_kind, "monthly_usd": None})
             _add(cells.setdefault((int((hour - since) // step), m, acct, o, pos, work, goal), _zero()), sums)
 
     def tree():
@@ -947,10 +1117,27 @@ def periods(docs, conn, since, until, by="day", org=None, now=None, here=None):
     for row in rows.values():
         _period_readings(row)
     keep_from = month_bounds(now=month_bounds(now=now)[0] - 1)[0]
-    return _round(dict(whole, v=2, by=by, org=org, computed_at=now, kept_from=keep_from, machine=mine,
-                       reported=sorted(reported), complete=_meta(conn, "spend_month_caught_up") == "1",
+    billing = _billing_summary(acct_infos, outside_runs_count=whole["total"]["outside_runs"])
+    return _round(dict(whole, v=3, by=by, org=org, computed_at=now, kept_from=keep_from, machine=mine,
+                       reported=sorted(reported), billing=billing,
+                       complete=_meta(conn, "spend_month_caught_up") == "1",
                        periods=[dict(rows[k], start=since + k * step) for k in sorted(rows)], to=until,
                        asked_from=asked, **{"from": since}))
+
+
+def _period_money(t):
+    """Short dollar tag for period lines: billed API spend when API-only, else clearly labeled list equiv."""
+    api = float(t.get("api_cost_usd") or 0.0)
+    lst = float(t.get("list_cost_usd") if "list_cost_usd" in t else (t.get("cost_usd") or 0.0))
+    sub = float(t.get("subscription_list_usd") or 0.0)
+    unk = float(t.get("unknown_list_usd") or 0.0)
+    if api > 0 and sub == 0 and unk == 0:
+        return f"${api:,.0f} API"
+    if api > 0:
+        return f"${api:,.0f} API (list ${lst:,.0f})"
+    if lst > 0:
+        return f"list ${lst:,.0f}"
+    return "$0"
 
 
 def render_periods(out, top=10):
@@ -959,8 +1146,24 @@ def render_periods(out, top=10):
     fmt = "%Y-%m-%d" if out["by"] == "day" else "%Y-%m-%d %H:00Z"
     span = (f"{time.strftime('%Y-%m-%d %H:%MZ', time.gmtime(out['from']))} to "
             f"{time.strftime('%Y-%m-%d %H:%MZ', time.gmtime(min(out['to'], out['computed_at'])))}")
-    lines = [f"Spend by {out['by']}, {span}{', ' + out['org'] + ' only' if out.get('org') else ''}. List cost at each "
-             "model's prices. Fresh tokens include uncached input, cache writes and output.",
+    billing = out.get("billing") or {}
+    mode = billing.get("mode") or "unknown"
+    has_api = bool(billing.get("api_accounts"))
+    head_verb = "Spend" if mode == "api" or (mode == "mixed" and has_api) else "Usage"
+    if mode == "api":
+        note = "Billed API cost at each model's prices."
+    elif mode == "subscription":
+        note = "Flat subscriptions ($0 API spend); list $ is API list-price equivalent as a workload weight."
+    elif mode == "mixed" and has_api:
+        note = "Mixed API and flat-subscription accounts; API $ is billed spend, list $ is API list-price equivalent."
+    elif mode == "mixed":
+        note = "Flat subscriptions and accounts with unknown billing ($0 verified API spend); list $ is API list-price equivalent as a workload weight."
+    elif mode == "none":
+        note = "No usage in this period."
+    else:
+        note = "Account billing unknown; list $ is API list-price equivalent, not cash spend."
+    lines = [f"{head_verb} by {out['by']}, {span}{', ' + out['org'] + ' only' if out.get('org') else ''}. {note} "
+             "Fresh tokens include uncached input, cache writes and output.",
              f"  machines: {out['machine']} (this one)"
              + "".join(f", {m} (its reports)" for m in out.get("reported") or [])]
     if not out.get("complete", True):
@@ -983,7 +1186,7 @@ def render_periods(out, top=10):
         return "?" if value is None else f"{value:.{digits}f}".rstrip("0").rstrip(".") + unit
 
     def sums(t):
-        text = (f"${t['cost_usd']:,.0f}  fresh {_num(t['fresh'])}  {t['responses']:,} responses"
+        text = (f"{_period_money(t)}  fresh {_num(t['fresh'])}  {t['responses']:,} responses"
                 f"  cache read {tokens(t['cache_read_m'], 'M', 6)}  cache write {tokens(t['cache_write_m'], 'M', 6)}"
                 f"  max context {tokens(t['max_context_k'], 'k', 3)}")
         if "cache_read_per_response" in t:
@@ -996,22 +1199,26 @@ def render_periods(out, top=10):
         return text
 
     def tops(d, n, name=label):
-        # one line per account, its top positions by cost, each with its cache reads per response (T0's rule reads
-        # the same in the events): the whole list of positions and works stays in --json
-        items = sorted(d.items(), key=lambda x: -x[1]["cost_usd"])
+        # one line per account, its top positions by workload weight, each with its cache reads per response (T0's
+        # rule reads the same in the events): the whole list of positions and works stays in --json
+        items = sorted(d.items(), key=lambda x: (-_weight(x[1]), -x[1].get("fresh", 0)))
 
         def one(k, v):
             rate = v.get("cache_read_per_response")
-            return f"{name(k)} ${v['cost_usd']:,.0f}" + (f" ({rate / 1e3:,.0f}k read/resp)" if rate is not None else "")
+            return f"{name(k)} {_period_money(v)}" + (f" ({rate / 1e3:,.0f}k read/resp)" if rate is not None else "")
         shown = ", ".join(one(k, v) for k, v in items[:n])
-        rest = sum(v["cost_usd"] for _, v in items[n:])
-        return shown + (f", {len(items) - n} more ${rest:,.0f}" if len(items) > n else "")
+        if len(items) > n:
+            rest = _zero()
+            for _, v in items[n:]:
+                _add(rest, v)
+            shown += f", {len(items) - n} more {_period_money(rest)}"
+        return shown
 
     def machines(t):
-        for m, mm in sorted(t["machines"].items(), key=lambda x: -x[1]["total"]["cost_usd"]):
+        for m, mm in sorted(t["machines"].items(), key=lambda x: (-_weight(x[1]["total"]), x[0])):
             lines.append(f"  {m}  {sums(mm['total'])}")
-            for a, aa in sorted(mm["accounts"].items(), key=lambda x: -x[1]["total"]["cost_usd"]):
-                lines.append(f"    {a} ${aa['total']['cost_usd']:,.0f}: {tops(aa['positions'], top)}")
+            for a, aa in sorted(mm["accounts"].items(), key=lambda x: (-_weight(x[1]["total"]), x[0])):
+                lines.append(f"    {a} {_period_money(aa['total'])}: {tops(aa['positions'], top)}")
     step = STEPS[out["by"]]
     for p in out["periods"]:
         part = p["start"] < out.get("asked_from", out["from"]) or p["start"] + step > min(out["to"], out["computed_at"])
@@ -1056,7 +1263,7 @@ def tick(conn, now, docs_fn=None, emit=None):
         docs = docs_fn()
         emit_hours(docs, conn, now, emit=emit)
     last = load()
-    if last and now - (last.get("computed_at") or 0) < REFRESH_S \
+    if last and last.get("v") == SUMS_VERSION and now - (last.get("computed_at") or 0) < REFRESH_S \
             and last.get("month") == _month_name(month_bounds(now=now)[0]):
         return False
     write(compute(docs if docs is not None else docs_fn(), conn, now=now))
@@ -1071,10 +1278,141 @@ def _num(n):
     return f"{n / 1e9:.2f}B" if n >= 1e9 else f"{n / 1e6:.1f}M" if n >= 1e6 else f"{n / 1e3:.0f}k" if n >= 1e3 else str(int(n))
 
 
-def _line(label, s):
-    out = f"  {label:<44} {_num(s['fresh']):>8}  ${s['cost_usd']:>10,.2f}"
-    if s.get("outside_runs"):
-        out += f"  + {_num(s.get('outside_fresh'))} in {s['outside_runs']} outside run(s)"
+def _pct_share(part, whole):
+    if not whole or part <= 0:
+        return None
+    pct = 100.0 * part / whole
+    return "<0.1%" if 0 < pct < 0.05 else f"{pct:.1f}%"
+
+
+def _unpack_node(x):
+    """Normalize a node sum dict (v2 billing-aware or legacy v1) into explicit billing fields."""
+    if not isinstance(x, dict):
+        return None
+    v2 = "list_cost_usd" in x or "api_cost_usd" in x
+    if v2:
+        list_usd = float(x.get("list_cost_usd") or 0.0)
+        api_usd = float(x.get("api_cost_usd") or 0.0)
+        sub_list = float(x.get("subscription_list_usd") or 0.0)
+        sub_usd = float(x.get("subscription_usd") or 0.0)
+        sub_unpriced = float(x.get("subscription_unpriced_list_usd") or 0.0)
+        unk_list = float(x.get("unknown_list_usd") or 0.0)
+    else:
+        # Legacy v1 sums only stored API list-price cost in `cost_usd`; never treat it as confirmed cash API spend.
+        list_usd = float(x.get("cost_usd") or 0.0)
+        api_usd = 0.0
+        sub_list = 0.0
+        sub_usd = 0.0
+        sub_unpriced = 0.0
+        unk_list = list_usd
+    return {
+        "v2": v2,
+        "fresh": int(x.get("fresh") or 0),
+        "outside_fresh": int(x.get("outside_fresh") or 0),
+        "outside_runs": int(x.get("outside_runs") or 0),
+        "responses": int(x.get("responses") or 0),
+        "list_cost_usd": list_usd,
+        "api_cost_usd": api_usd,
+        "subscription_list_usd": sub_list,
+        "subscription_usd": sub_usd,
+        "subscription_unpriced_list_usd": sub_unpriced,
+        "unknown_list_usd": unk_list,
+    }
+
+
+def has_cash_spend(billing=None):
+    """True when real cash dollars (API billing or configured subscription monthly_usd) are tracked."""
+    b = billing or {}
+    mode = b.get("mode")
+    if mode == "api":
+        return True
+    if mode == "subscription":
+        return bool(b.get("all_subscriptions_priced"))
+    if mode == "mixed":
+        return bool(b.get("api_accounts") or b.get("subscription_priced_accounts"))
+    return False
+
+
+def format_node(x, billing=None, total=None):
+    """Format one goal/condition/work's monthly usage or spend without conflating list prices with cash spend."""
+    if x is None:
+        return "no sums yet"
+    u = _unpack_node(x)
+    fresh, out_fresh = u["fresh"], u["outside_fresh"]
+    api_usd, list_usd = u["api_cost_usd"], u["list_cost_usd"]
+    sub_list, sub_usd, sub_unpriced = u["subscription_list_usd"], u["subscription_usd"], u["subscription_unpriced_list_usd"]
+    unk_list = u["unknown_list_usd"]
+    mode = (billing or {}).get("mode")
+    if fresh == 0 and out_fresh == 0 and list_usd == 0 and api_usd == 0 and sub_usd == 0:
+        return "$0 API, 0 fresh tokens" if mode == "api" else "0 fresh tokens"
+    if fresh and out_fresh:
+        tok = f"{_num(fresh)} fresh tokens (+ {_num(out_fresh)} outside)"
+    elif fresh:
+        tok = f"{_num(fresh)} fresh tokens"
+    elif out_fresh:
+        tok = f"{_num(out_fresh)} outside fresh tokens"
+    else:
+        tok = "0 fresh tokens"
+    total_sub = float((total or {}).get("subscription_list_usd") or 0.0)
+    if api_usd > 0 and sub_list == 0 and unk_list == 0 and out_fresh == 0:
+        return f"${api_usd:,.0f} API, {tok}"
+    if api_usd == 0 and unk_list == 0 and (sub_list > 0 or out_fresh > 0):
+        if sub_usd > 0 and sub_unpriced == 0:
+            return f"${sub_usd:,.0f} sub share, {tok} (${list_usd:,.0f} API list equiv)"
+        if sub_usd > 0:
+            return f"${sub_usd:,.0f} priced sub + unpriced sub, {tok} (${list_usd:,.0f} API list equiv)"
+        share = _pct_share(sub_list, total_sub)
+        if sub_list > 0 and share:
+            return f"{tok}, {share} of sub usage (flat subscription; ${list_usd:,.0f} API list equiv)"
+        if sub_list > 0:
+            return f"{tok} (flat subscription; ${list_usd:,.0f} API list equiv)"
+        return f"{tok} (flat subscription)"
+    if api_usd == 0 and sub_list == 0 and out_fresh == 0:
+        return f"{tok} (${list_usd:,.0f} API list equiv; billing unknown)"
+    parts = []
+    if api_usd > 0:
+        parts.append(f"${api_usd:,.0f} API")
+    if sub_usd > 0 and sub_unpriced == 0:
+        parts.append(f"${sub_usd:,.0f} sub share")
+    elif sub_usd > 0:
+        parts.append(f"${sub_usd:,.0f} priced sub + unpriced sub")
+    elif sub_list > 0:
+        share = _pct_share(sub_list, total_sub)
+        parts.append(f"{share} sub" if share else "flat sub")
+    elif out_fresh > 0:
+        parts.append("flat sub")
+    if unk_list > 0:
+        parts.append("unknown billing")
+    return f"{' + '.join(parts)}, {tok} (${list_usd:,.0f} API list equiv)"
+
+
+def _line(label, s, billing=None, total=None):
+    u = _unpack_node(s)
+    api_usd, list_usd = u["api_cost_usd"], u["list_cost_usd"]
+    sub_list, sub_usd, sub_unpriced = u["subscription_list_usd"], u["subscription_usd"], u["subscription_unpriced_list_usd"]
+    unk_list = u["unknown_list_usd"]
+    mode = (billing or {}).get("mode")
+    total_sub = float((total or {}).get("subscription_list_usd") or 0.0)
+    if api_usd > 0 and sub_list == 0 and unk_list == 0:
+        money = f"${api_usd:>10,.2f}"
+    elif api_usd == 0 and unk_list == 0 and sub_list > 0:
+        if sub_usd > 0 and sub_unpriced == 0:
+            money = f"${sub_usd:>10,.2f} sub  (list ${list_usd:>10,.2f})"
+        elif sub_usd > 0:
+            money = f"${sub_usd:>10,.2f}+sub  (list ${list_usd:>10,.2f})"
+        else:
+            share = _pct_share(sub_list, total_sub) or "0.0%"
+            money = f"{share:>6} sub  (list ${list_usd:>10,.2f})"
+    elif api_usd > 0:
+        extra = f" + ${sub_usd:,.2f} sub" if sub_usd > 0 else ""
+        money = f"${api_usd:>10,.2f} API{extra}  (list ${list_usd:>10,.2f})"
+    elif list_usd > 0:
+        money = f"(list ${list_usd:>10,.2f})"
+    else:
+        money = f"${0.0:>10,.2f}" if mode == "api" else f"{'—':>11}"
+    out = f"  {label:<44} {_num(u['fresh']):>8}  {money}"
+    if u["outside_runs"]:
+        out += f"  + {_num(u['outside_fresh'])} in {u['outside_runs']} outside run(s)"
     return out
 
 
@@ -1083,13 +1421,35 @@ def render(out, org=None):
     if not out:
         return "no spend computed yet (the listener writes it; `of capacity spend --fresh` computes it now)"
     when = time.strftime("%Y-%m-%d %H:%MZ", time.gmtime(out.get("computed_at") or 0))
-    lines = [f"Spend in {out['month']}, fresh tokens and list cost, to {when} ({100 * out.get('elapsed', 0):.0f}% of "
-             f"the month){'' if out.get('complete', True) else '; the month is still being read, so it is low'}"]
+    billing = out.get("billing") or {}
+    total = out.get("total") or _zero()
+    mode = billing.get("mode")
+    if mode == "subscription" and billing.get("all_subscriptions_priced"):
+        hdr = (f"Spend in {out['month']} (flat subscriptions: ${billing['subscription_monthly_usd']:,.0f}/mo across "
+               f"{billing['subscription_accounts']} seat(s); $0 API)")
+    elif mode == "subscription":
+        hdr = f"Usage in {out['month']} (flat subscriptions; $0 API spend)"
+    elif mode == "api":
+        hdr = f"Spend in {out['month']} (API billing)"
+    elif mode == "mixed" and (billing.get("api_accounts") or billing.get("subscription_priced_accounts")):
+        hdr = f"Spend in {out['month']} (mixed: API + flat subscriptions)"
+    elif mode == "mixed":
+        hdr = f"Usage in {out['month']} (flat subscriptions + unknown billing; $0 verified API spend)"
+    elif mode == "none":
+        hdr = f"Usage in {out['month']} (no usage yet)"
+    else:
+        hdr = f"Usage in {out['month']} (account billing unknown; API list equiv, not cash spend)"
+    lines = [f"{hdr}, to {when} ({100 * out.get('elapsed', 0):.0f}% of the month)"
+             f"{'' if out.get('complete', True) else '; the month is still being read, so it is low'}"]
+    if mode == "subscription" and not billing.get("all_subscriptions_priced"):
+        lines.append("  API list equiv is shown as a workload weight, not cash spend "
+                     "(set monthly_usd in accounts.yaml to allocate flat seat fees)")
     for name, o in sorted((out.get("orgs") or {}).items()):
         if org and name != org:
             continue
         if not any((o.get(k) or {}) for k in ("works", "unattributed")) and \
-                not any(g["total"]["responses"] for g in (o.get("goals") or {}).values()):
+                not any(g["total"]["responses"] or g["total"].get("outside_runs")
+                        for g in (o.get("goals") or {}).values()):
             continue
         lines.append(f"\n{name}")
         goals = o.get("goals") or {}
@@ -1099,7 +1459,8 @@ def render(out, org=None):
 
         def walk(gid, depth):
             g = goals[gid]
-            lines.append(_line("  " * depth + gid + ("" if g.get("known", True) else " (not in goals:)"), g["total"]))
+            lines.append(_line("  " * depth + gid + ("" if g.get("known", True) else " (not in goals:)"),
+                               g["total"], billing=billing, total=total))
             for c in sorted(kids.get(gid, [])):
                 walk(c, depth + 1)
         if goals:
@@ -1109,23 +1470,32 @@ def render(out, org=None):
         if o.get("conditions"):
             lines.append(" conditions")
             for cid, c in sorted(o["conditions"].items()):
-                lines.append(_line("  " + cid, c["total"]))
+                lines.append(_line("  " + cid, c["total"], billing=billing, total=total))
         if o.get("works"):
             lines.append(" works")
-            for wid, w in sorted(o["works"].items(), key=lambda x: -x[1]["cost_usd"]):
+            for wid, w in sorted(o["works"].items(),
+                                 key=lambda x: (-_weight(x[1]), -(x[1].get("fresh", 0) + x[1].get("outside_fresh", 0)))):
                 to = w.get("goal") or w.get("condition") or "no goal"
-                lines.append(_line(f"  {wid} -> {to}" + ("" if w.get("known", True) else " (not in works:)"), w))
+                lines.append(_line(f"  {wid} -> {to}" + ("" if w.get("known", True) else " (not in works:)"),
+                                   w, billing=billing, total=total))
         if o.get("unattributed"):
             lines.append(" unattributed (no --work declared, and no single open work or goal)")
-            for pos, s in sorted(o["unattributed"].items(), key=lambda x: -x[1]["cost_usd"]):
-                lines.append(_line("  " + pos, s))
+            for pos, s in sorted(o["unattributed"].items(),
+                                 key=lambda x: (-_weight(x[1]), -(x[1].get("fresh", 0) + x[1].get("outside_fresh", 0)))):
+                lines.append(_line("  " + pos, s, billing=billing, total=total))
         bm = o.get("by_method") or {}
-        tot = sum(s["cost_usd"] for s in bm.values()) or 1
-        lines.append(" by how: " + ", ".join(f"{k} {100 * s['cost_usd'] / tot:.0f}%" for k, s in sorted(bm.items())))
+        tot_w = sum(_weight(s) for s in bm.values())
+        if tot_w > 0:
+            lines.append(" by how: " + ", ".join(f"{k} {100 * _weight(s) / tot_w:.0f}%" for k, s in sorted(bm.items())))
+        else:
+            tot_tok = sum((s.get("fresh") or 0) + (s.get("outside_fresh") or 0) for s in bm.values()) or 1
+            lines.append(" by how: " + ", ".join(
+                f"{k} {100 * ((s.get('fresh') or 0) + (s.get('outside_fresh') or 0)) / tot_tok:.0f}%"
+                for k, s in sorted(bm.items())))
     if not org:
         lines.append("")
-        lines.append(_line("sessions no position held", out.get("unowned") or _zero()))
-        lines.append(_line("all", out.get("total") or _zero()))
+        lines.append(_line("sessions no position held", out.get("unowned") or _zero(), billing=billing, total=total))
+        lines.append(_line("all", total, billing=billing, total=total))
         if out.get("outside"):
             lines.append("\nruns on other harnesses (of subagent run; fresh tokens, no list cost: flat plans)")
             for key, b in sorted(out["outside"].items()):

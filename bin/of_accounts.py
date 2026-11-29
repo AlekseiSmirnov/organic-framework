@@ -21,12 +21,29 @@ import of_events
 
 FILE = "accounts.yaml"
 NAME = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
-HEADER = ("# The Claude Code accounts on this machine (docs/accounts.md): name, config_dir, optional label.\n"
+BILLING_KINDS = ("subscription", "api")
+HEADER = ("# The Claude Code accounts on this machine (docs/accounts.md): name, config_dir, optional label,\n"
+          "# billing (subscription|api), monthly_usd.\n"
           "# `of account add|remove|adopt` writes it; OF starts, moves and resumes sessions only on these.\n")
 
 
 class AccountError(Exception):
     pass
+
+
+def _parse_billing(billing=None, monthly_usd=None):
+    """Validate optional account billing metadata (`billing`: subscription|api, `monthly_usd`: >= 0)."""
+    out = {}
+    if billing is not None:
+        b = str(billing).strip().lower()
+        if b not in BILLING_KINDS:
+            raise AccountError(f"billing must be one of {', '.join(BILLING_KINDS)}: {billing!r}")
+        out["billing"] = b
+    if monthly_usd is not None:
+        if isinstance(monthly_usd, bool) or not isinstance(monthly_usd, (int, float)) or monthly_usd < 0:
+            raise AccountError(f"monthly_usd must be a non-negative number: {monthly_usd!r}")
+        out["monthly_usd"] = float(monthly_usd)
+    return out
 
 
 def path():
@@ -88,7 +105,14 @@ def load(p=None):
     out = []
     for e in doc.get("accounts") or []:
         if isinstance(e, dict) and e.get("name") and e.get("config_dir"):
-            out.append({k: str(e[k]) for k in ("name", "config_dir", "label") if e.get(k)})
+            row = {k: str(e[k]) for k in ("name", "config_dir", "label") if e.get(k)}
+            b = str(e["billing"]).strip().lower() if e.get("billing") else None
+            if b in BILLING_KINDS:
+                row["billing"] = b
+            m = e.get("monthly_usd")
+            if isinstance(m, (int, float)) and not isinstance(m, bool) and m >= 0:
+                row["monthly_usd"] = float(m)
+            out.append(row)
     return out
 
 
@@ -245,7 +269,8 @@ def _file_task(title, steps, of_bin=None, run=subprocess.run):
     return r.returncode == 0, ((r.stdout if r.returncode == 0 else r.stderr or r.stdout) or "").strip()
 
 
-def add(name, config_dir=None, label=None, home=None, logged_in=None, ask=None, log=print, codex=False):
+def add(name, config_dir=None, label=None, home=None, logged_in=None, ask=None, log=print, codex=False,
+        billing=None, monthly_usd=None):
     """Add an account: create its folder (mode 700), list it, and file one owner task to log in there unless it is
     logged in already. The accounts found by name are listed too, so adding the first one hides none of them.
     `ask(title, steps)` -> (filed, output); when the task cannot be filed, the steps are printed for whoever runs this
@@ -253,6 +278,7 @@ def add(name, config_dir=None, label=None, home=None, logged_in=None, ask=None, 
     import of_capacity
     if not NAME.fullmatch(name or ""):
         raise AccountError(f"an account name is lowercase letters, digits, - and _, at most 32 characters: {name!r}")
+    extra = _parse_billing(billing, monthly_usd)
     default = f"~/.codex-{name}" if codex else ("~/.claude" if name == "default" else f"~/.claude-{name}")
     d = config_dir or default
     full = expand(d, home)
@@ -271,7 +297,9 @@ def add(name, config_dir=None, label=None, home=None, logged_in=None, ask=None, 
                 raise AccountError(f"the folder {e[key]} is already the account {e['name']}")
         os.makedirs(full, mode=0o700, exist_ok=True)
         if not any(e["name"] == name for e in es):
-            es.append({k: v for k, v in (("name", name), (key, tilde(full, home)), ("label", label)) if v})
+            entry = {k: v for k, v in (("name", name), (key, tilde(full, home)), ("label", label)) if v}
+            entry.update(extra)
+            es.append(entry)
         if codex:
             save(seats=es)
         else:
@@ -471,6 +499,9 @@ def main(argv):
     a.add_argument("--home", help="Codex seat folder (default: ~/.codex-<name>)")
     a.add_argument("--config-dir", dest="config_dir", help="default: ~/.claude-<name> (~/.claude for 'default')")
     a.add_argument("--label", help="a note shown in the list, for example whose subscription it is")
+    a.add_argument("--billing", choices=BILLING_KINDS, help="explicit billing kind (subscription or api)")
+    a.add_argument("--monthly-usd", dest="monthly_usd", type=float,
+                   help="flat monthly seat cost in USD for a subscription account")
     r = sub.add_parser("remove", help="stop using an account; its folder is kept")
     r.add_argument("name")
     sub.add_parser("adopt", help="write accounts.yaml from the folders found by name (~/.claude, ~/.claude-<name>)")
@@ -487,11 +518,12 @@ def main(argv):
                 for seat in codex_seats():
                     print(f"codex:{seat['name']}  {tilde(seat['home'])}")
         elif args.action == "add":
-            if args.codex and (args.config_dir or args.label):
-                ap.error("--config-dir and --label apply to Claude accounts")
+            if args.codex and (args.config_dir or args.label or args.billing):
+                ap.error("--config-dir, --label and --billing apply to Claude accounts")
             if args.home and not args.codex:
                 ap.error("--home requires --codex")
-            add(args.name, args.home if args.codex else args.config_dir, args.label, codex=args.codex)
+            add(args.name, args.home if args.codex else args.config_dir, args.label, codex=args.codex,
+                billing=args.billing, monthly_usd=args.monthly_usd)
         elif args.action == "remove":
             remove(args.name)
         elif args.action == "adopt":
