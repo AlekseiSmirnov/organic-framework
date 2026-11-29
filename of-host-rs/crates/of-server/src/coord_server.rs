@@ -64,6 +64,7 @@ const SHARED_COORD_EVENTS: &[&str] = &[
     "of.ask_escalated",
     "of.ask_withdrawn",
     "of.ask_amended",
+    "of.ask_reassigned",
     "of.escalation_due",
     "of.question_labelled",
     "of.ask_handed",

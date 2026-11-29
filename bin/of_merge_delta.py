@@ -67,7 +67,8 @@ PERSON_ACTS = ("of.agent_question_answered", "of.human_prompt", "of.prompt_origi
 # they name is ORG's (of_review on organic-framework PR 195: a withdrawal labelled with one organization closed
 # another's ask)
 ASK_REFS = ("of.agent_question_answered", "of.agent_question_judged", "of.ask_withdrawn", "of.ask_snoozed",
-            "of.ask_handed", "of.ask_escalated", "of.ask_amended", "of.question_labelled", "of.escalation_due")
+            "of.ask_handed", "of.ask_escalated", "of.ask_amended", "of.ask_reassigned", "of.question_labelled",
+            "of.escalation_due")
 TABLES = ("blob", "hook_record", "transcript_record", "session_fork", "event")
 
 

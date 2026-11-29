@@ -261,7 +261,7 @@ if [ \"${{OF_USE_PYTHON:-0}}\" != \"1\" ] && [ -x \"{of_rs}\" ]; then\n\
       esac ;;\n\
     asks)\n\
       use_rs=1; s=0\n\
-      for a in \"$@\"; do if [ \"$s\" = \"0\" ]; then s=1; continue; fi; case \"$a\" in --chat|--all|--org) ;; -*|answer|answered|withdraw|deliver|deny|reopen|check) use_rs=0 ;; esac; done\n\
+      for a in \"$@\"; do if [ \"$s\" = \"0\" ]; then s=1; continue; fi; case \"$a\" in --chat|--all|--org) ;; -*|answer|answered|withdraw|reassign|deliver|deny|reopen|check) use_rs=0 ;; esac; done\n\
       [ \"$use_rs\" = \"1\" ] && exec \"{of_rs}\" cli \"$@\" ;;\n\
     who)\n\
       use_rs=1; s=0\n\

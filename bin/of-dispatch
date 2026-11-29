@@ -168,7 +168,7 @@ def main():
                      and not any(a in ("-h", "--help", "--json") for a in args))
                     or (verb == "who" and not any(a.startswith("-") and a != "--org" for a in args[1:]))
                     or (verb == "asks" and not any(
-                        a in ("answer", "answered", "withdraw", "deliver", "deny", "reopen", "check")
+                        a in ("answer", "answered", "withdraw", "reassign", "deliver", "deny", "reopen", "check")
                         or (a.startswith("-") and a not in ("--chat", "--all", "--org"))
                         for a in args[1:]))
                     or (verb == "send" and not any(a in ("-h", "--help", "--grant", "--file", "--dry-run") for a in args[1:]))

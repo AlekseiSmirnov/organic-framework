@@ -18,7 +18,7 @@ OF v2 does **not** require a flag-day rewrite or closing your running sessions:
 | Layer | OF v1 | OF v2 |
 |---|---|---|
 | Organization structure | `registry/positions.yaml` | `config/organization.lua` (evaluated inside Bench's closed Lua sandbox; `positions.yaml` kept in sync during transition) |
-| Packages & rules | Python modules in `bin/` | 16 pure-Lua Bench packages (`of-standard`, `of-views`, `of-studio`, ...) cryptographically sealed in `Benchfile.lock` |
+| Packages & rules | Python modules in `bin/` | 18 pure-Lua Bench packages (`of-standard`, `of-views`, `of-studio`, `of-org-topology`, `of-alerts`, ...) cryptographically sealed in `Benchfile.lock` |
 | Guard (`PreToolUse`) | Python `of_guard.py` | Compiled Rust `of-hook-rs` + `of-supervisor` (`hook.sock`), evaluating org `security/rules.lua` fail-closed |
 | External credentials & tools | Ad-hoc scripts, env vars, or harness-local tokens | Declarative `config/access.lua` + generic zero-secret `of-supervisor` Doors ([`doors.md`](doors.md)) |
 | Agent guidance | Long prose in `AGENTS.md` | Progressive-disclosure Bench package `skills/*/SKILL.md` synced to Claude Code / Codex / AGY |
@@ -29,7 +29,7 @@ OF v2 does **not** require a flag-day rewrite or closing your running sessions:
 
 Keep v1 untouched at its existing path (for example `~/organic-framework`). Install v2 side-by-side (for example under `~/of-v2/`):
 
-**Quick install (prebuilt release tarball with SHA-256 verification — installs `of-rs`, `of-hook`, `of-server`, and all 16 Bench packages to `~/of-v2/`):**
+**Quick install (prebuilt release tarball with SHA-256 verification — installs `of-rs`, `of-hook`, `of-server`, and all 18 Bench packages to `~/of-v2/`):**
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/organic-framework/organic-framework/main/scripts/install-v2.sh | sh
@@ -52,7 +52,7 @@ Or install manually from a build host / release tarball:
      ln -sfn ~/of-v2/bin/of-hook   ~/.local/bin/of-hook-rs
      ln -sfn ~/of-v2/bin/of-server ~/.local/bin/of-server-rs
      ```
-2. **Install the 16 pure-Lua Bench packages** into `~/of-v2/packages/` (including `of-standard`, `of-access`, `of-guard`, `of-hooks`, `of-asks`, `of-adapters`, `of-organizational-structure`, `of-onboarding`, `of-views`, `of-studio`, etc.), and if using the optional v1/v2 side-by-side switcher, place the repository at `~/of-v2/organic-framework/` and Python Bench at `~/.local/share/bench`:
+2. **Install the 18 pure-Lua Bench packages** into `~/of-v2/packages/` (including `of-standard`, `of-access`, `of-guard`, `of-hooks`, `of-asks`, `of-adapters`, `of-organizational-structure`, `of-onboarding`, `of-views`, `of-studio`, `of-org-topology`, `of-alerts`, etc.), and if using the optional v1/v2 side-by-side switcher, place the repository at `~/of-v2/organic-framework/` and Python Bench at `~/.local/share/bench`:
    ```bash
    mkdir -p ~/.local/share
    ln -sfn ~/of-v2/bench ~/.local/share/bench
