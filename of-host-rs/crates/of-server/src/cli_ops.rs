@@ -203,6 +203,15 @@ fn resolve_server_url(org: &OrgConfig, config_dir: &Path) -> Result<String> {
             }
         }
     }
+    // Fallback for single-machine local setups where orgs.yaml omits `server:` and server.yaml defines host/port.
+    let srv_path = config_dir.join("server.yaml");
+    if let Ok(raw) = fs::read_to_string(&srv_path) {
+        if let Ok(cfg) = serde_yaml::from_str::<crate::coord_server::CoordConfig>(&raw) {
+            let host = cfg.host.unwrap_or_else(|| "127.0.0.1".into());
+            let port = cfg.port.unwrap_or(18200);
+            return Ok(format!("http://{host}:{port}"));
+        }
+    }
     bail!("no coordination server configured for org {}", org.name)
 }
 

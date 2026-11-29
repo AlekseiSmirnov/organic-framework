@@ -1360,32 +1360,102 @@ pub fn run_lua_view(conn: &Connection, state_dir: &Path, lv: &LuaViewSpec, top: 
                 raw_rows.push(item);
             }
         }
-        // Prune high-volume turn/session lifecycle rows that cannot affect any card:
-        // - `of.turn_end` only closes `of.permission_request` sessions
-        // - `of.human_prompt` / `of.session_end` only affect sessions that have an ask/permission
-        // And strip unused large payload fields so large stores stay well under Lua VM memory/budget limits.
-        let mut perm_sessions: HashSet<String> = HashSet::new();
-        let mut ask_sessions: HashSet<String> = HashSet::new();
-        for (_, _, name, sid, _, _, _, _, _) in &raw_rows {
-            if let Some(ref s) = sid {
-                if name == "of.permission_request" {
-                    perm_sessions.insert(s.clone());
-                    ask_sessions.insert(s.clone());
-                } else if name == "of.agent_question" {
-                    ask_sessions.insert(s.clone());
+        // Prune already-closed historical asks + irrelevant turn/session lifecycle rows so large
+        // event stores (hundreds of thousands of rows) stay well within the Lua VM memory budget
+        // while keeping 100% of open asks and recent activity (last 7 days) lossless.
+        let mut closed_ask_ids: HashSet<String> = HashSet::new();
+        for (_, _, name, _, _, _, _, pl_s, _) in &raw_rows {
+            if matches!(
+                name.as_str(),
+                "of.agent_question_answered" | "of.ask_withdrawn" | "of.ask_escalated"
+            ) {
+                if let Some(pl) = pl_s.as_deref().and_then(|s| serde_json::from_str::<Value>(s).ok()) {
+                    for key in ["ask_id", "event_id", "reply_to"] {
+                        if let Some(id) = pl.get(key).and_then(|v| v.as_str()) {
+                            if !id.is_empty() {
+                                closed_ask_ids.insert(id.to_string());
+                            }
+                        }
+                    }
+                    if let Some(arr) = pl.get("ask_ids").and_then(|v| v.as_array()) {
+                        for id in arr.iter().filter_map(|v| v.as_str()) {
+                            if !id.is_empty() {
+                                closed_ask_ids.insert(id.to_string());
+                            }
+                        }
+                    }
                 }
             }
         }
+        let cutoff_ts = (chrono::Utc::now() - chrono::Duration::days(7))
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string();
+
+        let mut active_ask_ids: HashSet<String> = HashSet::new();
+        let mut perm_sessions: HashSet<String> = HashSet::new();
+        let mut ask_sessions: HashSet<String> = HashSet::new();
+        for (eid, ts, name, sid, _, _, _, _, _) in &raw_rows {
+            let recent = ts.as_str() >= cutoff_ts.as_str();
+            if name == "of.agent_question" || name == "of.permission_request" {
+                if recent || !closed_ask_ids.contains(eid) {
+                    active_ask_ids.insert(eid.clone());
+                    if let Some(ref s) = sid {
+                        ask_sessions.insert(s.clone());
+                        if name == "of.permission_request" {
+                            perm_sessions.insert(s.clone());
+                        }
+                    }
+                }
+            }
+        }
+
         let mut events = Vec::new();
         for (eid, ts, name, sid, pos, src_s, org, pl_s, host) in raw_rows {
+            let recent = ts.as_str() >= cutoff_ts.as_str();
             if name == "of.turn_end" {
-                let keep = sid.as_deref().map(|s| perm_sessions.contains(s)).unwrap_or(false);
+                let keep = recent
+                    && sid
+                        .as_deref()
+                        .map(|s| perm_sessions.contains(s))
+                        .unwrap_or(false);
                 if !keep {
                     continue;
                 }
             } else if name == "of.human_prompt" || name == "of.session_end" {
-                let keep = sid.as_deref().map(|s| ask_sessions.contains(s)).unwrap_or(false);
+                let keep = recent
+                    && sid
+                        .as_deref()
+                        .map(|s| ask_sessions.contains(s))
+                        .unwrap_or(false);
                 if !keep {
+                    continue;
+                }
+            } else if name == "of.agent_question" || name == "of.permission_request" {
+                if !active_ask_ids.contains(&eid) {
+                    continue;
+                }
+            } else if !recent {
+                // Skip old auxiliary events (answers/refs/judgments) for already-pruned historical asks.
+                let references_active = pl_s
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                    .map(|pl| {
+                        ["ask_id", "event_id", "reply_to"]
+                            .iter()
+                            .filter_map(|k| pl.get(*k).and_then(|v| v.as_str()))
+                            .any(|id| active_ask_ids.contains(id))
+                            || pl
+                                .get("ask_ids")
+                                .and_then(|v| v.as_array())
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter_map(|v| v.as_str())
+                                        .any(|id| active_ask_ids.contains(id))
+                                })
+                                .unwrap_or(false)
+                    })
+                    .unwrap_or(false);
+                if !references_active {
                     continue;
                 }
             }
@@ -1433,7 +1503,11 @@ pub fn run_lua_view(conn: &Connection, state_dir: &Path, lv: &LuaViewSpec, top: 
 
         conn.execute_batch("BEGIN IMMEDIATE")?;
         let res: Result<()> = (|| {
-            conn.execute("DELETE FROM view_asks", [])?;
+            // Preserve pruned historical closed asks while replacing all open/recent rows cleanly.
+            conn.execute(
+                "DELETE FROM view_asks WHERE state IN ('open', 'escalated', 'claimed') OR ts >= ?1",
+                params![cutoff_ts],
+            )?;
             for a in &asks {
                 let eid = a.get("event_id").and_then(|v| v.as_str()).unwrap_or("");
                 if eid.is_empty() {
