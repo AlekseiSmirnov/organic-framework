@@ -73,6 +73,8 @@ pub struct PositionSpec {
     pub runtime: String,
     pub machine: String,
     pub aliases: Vec<String>,
+    pub status: String,
+    pub redirect_to: String,
 }
 
 #[derive(Debug, Clone)]
@@ -394,6 +396,19 @@ pub(crate) fn load_positions_from_lock(org: &str, org_root: &Path) -> Vec<Positi
             .and_then(|x| x.as_array())
             .map(|a| a.iter().filter_map(|i| i.as_str().map(String::from)).collect())
             .unwrap_or_default();
+        let status = obj
+            .get("status")
+            .and_then(|x| x.as_str())
+            .unwrap_or("active")
+            .trim()
+            .to_ascii_lowercase();
+        let redirect_to = obj
+            .get("redirect_to")
+            .or_else(|| obj.get("absorbed_by"))
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
         Some(PositionSpec {
             org: org.to_string(),
             name,
@@ -401,6 +416,8 @@ pub(crate) fn load_positions_from_lock(org: &str, org_root: &Path) -> Vec<Positi
             runtime,
             machine,
             aliases,
+            status,
+            redirect_to,
         })
     };
     if let Some(arr) = cfg.get("positions").and_then(|v| v.as_array()) {
@@ -1867,6 +1884,8 @@ mod tests {
                 runtime: "agent".into(),
                 machine: String::new(),
                 aliases: vec!["old_ops".into()],
+                status: "active".into(),
+                redirect_to: String::new(),
             },
             PositionSpec {
                 org: "acme".into(),
@@ -1875,6 +1894,8 @@ mod tests {
                 runtime: "human".into(),
                 machine: "mach-1".into(),
                 aliases: vec![],
+                status: "active".into(),
+                redirect_to: String::new(),
             },
         ];
         let agents = vec![LiveAgent {
@@ -1899,6 +1920,8 @@ mod tests {
                 runtime: "agent".into(),
                 machine: "mach-1".into(),
                 aliases: vec![],
+                status: "active".into(),
+                redirect_to: String::new(),
             },
             PositionSpec {
                 org: "acme".into(),
@@ -1907,6 +1930,8 @@ mod tests {
                 runtime: "agent".into(),
                 machine: "mach-1".into(),
                 aliases: vec![],
+                status: "active".into(),
+                redirect_to: String::new(),
             },
             PositionSpec {
                 org: "acme".into(),
@@ -1915,6 +1940,8 @@ mod tests {
                 runtime: "agent".into(),
                 machine: String::new(),
                 aliases: vec!["legacy_restarted".into()],
+                status: "active".into(),
+                redirect_to: String::new(),
             },
             PositionSpec {
                 org: "acme".into(),
@@ -1923,6 +1950,8 @@ mod tests {
                 runtime: "agent".into(),
                 machine: "other-mach".into(),
                 aliases: vec![],
+                status: "active".into(),
+                redirect_to: String::new(),
             },
         ];
         let agents = vec![

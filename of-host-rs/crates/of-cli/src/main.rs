@@ -357,6 +357,9 @@ enum HotCliCmd {
         due: Option<String>,
         #[arg(long)]
         org: Option<String>,
+        /// Allow filing an ask to a parked or closed position
+        #[arg(long = "allow-inactive", alias = "allow-parked")]
+        allow_inactive: bool,
     },
     /// List open cards from read-only event store views
     Asks {
@@ -379,6 +382,9 @@ enum HotCliCmd {
         fyi: bool,
         #[arg(long)]
         org: Option<String>,
+        /// Allow queueing a message to a parked or closed position
+        #[arg(long = "allow-inactive", alias = "allow-parked")]
+        allow_inactive: bool,
     },
     /// Read and optionally take queued inbox messages
     Inbox {
@@ -1060,6 +1066,7 @@ async fn main() -> Result<()> {
                 tags,
                 due,
                 org,
+                allow_inactive,
             } => {
                 of_server::cli_ops::cmd_ask(of_server::cli_ops::AskArgs {
                     text,
@@ -1070,6 +1077,7 @@ async fn main() -> Result<()> {
                     tags,
                     due,
                     org,
+                    allow_inactive,
                 })
                 .await?
             }
@@ -1083,6 +1091,7 @@ async fn main() -> Result<()> {
                 reply_to,
                 fyi,
                 org,
+                allow_inactive,
             } => {
                 of_server::cli_ops::cmd_send(of_server::cli_ops::SendArgs {
                     target,
@@ -1091,6 +1100,7 @@ async fn main() -> Result<()> {
                     reply_to,
                     fyi,
                     org,
+                    allow_inactive,
                 })
                 .await?
             }

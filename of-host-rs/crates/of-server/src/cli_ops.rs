@@ -206,6 +206,71 @@ fn resolve_server_url(org: &OrgConfig, config_dir: &Path) -> Result<String> {
     bail!("no coordination server configured for org {}", org.name)
 }
 
+fn is_inactive_status(status: &str) -> bool {
+    matches!(
+        status.trim().to_ascii_lowercase().as_str(),
+        "parked" | "closed" | "finished" | "archived" | "retired"
+    )
+}
+
+fn check_recipient_active(
+    positions: &[crate::relay::PositionSpec],
+    target_pos: &str,
+    allow_inactive: bool,
+) -> Result<()> {
+    let want = target_pos.trim();
+    if want.is_empty() {
+        return Ok(());
+    }
+    let Some(spec) = positions
+        .iter()
+        .find(|p| p.name == want || p.aliases.iter().any(|a| a == want))
+    else {
+        return Ok(());
+    };
+    if !is_inactive_status(&spec.status) {
+        return Ok(());
+    }
+    let msg = if !spec.redirect_to.is_empty() {
+        format!(
+            "recipient '{}' is {} (routed to '{}'); send to '{}' instead (or pass --allow-inactive)",
+            spec.name, spec.status, spec.redirect_to, spec.redirect_to
+        )
+    } else {
+        format!(
+            "recipient '{}' is {} and has no live holder; run `of who` to pick an active position (or pass --allow-inactive)",
+            spec.name, spec.status
+        )
+    };
+    if allow_inactive {
+        eprintln!("warning: {msg}");
+        return Ok(());
+    }
+    bail!("{msg}")
+}
+
+fn check_org_recipient_active(
+    config_dir: &Path,
+    default_org: &OrgConfig,
+    target_org: &str,
+    target_pos: &str,
+    allow_inactive: bool,
+) -> Result<()> {
+    let resolved_org = if target_org == default_org.name {
+        Some(default_org.clone())
+    } else {
+        resolve_org(config_dir, Some(target_org)).ok()
+    };
+    let Some(org_cfg) = resolved_org else {
+        return Ok(());
+    };
+    let Some(ref p) = org_cfg.path else {
+        return Ok(());
+    };
+    let positions = crate::relay::load_positions_from_lock(&org_cfg.name, &expand_home(p));
+    check_recipient_active(&positions, target_pos, allow_inactive)
+}
+
 fn session_for_position(org: &OrgConfig, pos: &str) -> String {
     if let Ok(sid) = std::env::var("OF_SESSION_ID") {
         let trimmed = sid.trim();
@@ -557,6 +622,7 @@ pub struct AskArgs {
     pub tags: Option<String>,
     pub due: Option<String>,
     pub org: Option<String>,
+    pub allow_inactive: bool,
 }
 
 pub async fn cmd_ask(args: AskArgs) -> Result<()> {
@@ -566,7 +632,7 @@ pub async fn cmd_ask(args: AskArgs) -> Result<()> {
     let pos = resolve_position(args.from.as_deref())?;
     let machine_id = load_machine_id(&state_dir);
     let server_url = resolve_server_url(&org, &config_dir)?;
-    let client = CoordHttpClient::new(server_url, config_dir, state_dir, machine_id.clone());
+    let client = CoordHttpClient::new(server_url, config_dir.clone(), state_dir, machine_id.clone());
 
     let to = args
         .to
@@ -575,6 +641,11 @@ pub async fn cmd_ask(args: AskArgs) -> Result<()> {
         .filter(|s| !s.is_empty())
         .unwrap_or("founder")
         .to_string();
+    let (to_org, to_pos) = match to.split_once(':') {
+        Some((o, p)) => (o, p),
+        None => (org.name.as_str(), to.as_str()),
+    };
+    check_org_recipient_active(&config_dir, &org, to_org, to_pos, args.allow_inactive)?;
     let (clean_text, _) = neutralize_mentions(&args.text);
     let opts: Vec<String> = args
         .options
@@ -818,6 +889,7 @@ pub struct SendArgs {
     pub reply_to: Option<String>,
     pub fyi: bool,
     pub org: Option<String>,
+    pub allow_inactive: bool,
 }
 
 pub async fn cmd_send(args: SendArgs) -> Result<()> {
@@ -827,12 +899,13 @@ pub async fn cmd_send(args: SendArgs) -> Result<()> {
     let from_pos = resolve_position(args.from.as_deref())?;
     let machine_id = load_machine_id(&state_dir);
     let server_url = resolve_server_url(&org, &config_dir)?;
-    let client = CoordHttpClient::new(server_url, config_dir, state_dir, machine_id);
+    let client = CoordHttpClient::new(server_url, config_dir.clone(), state_dir, machine_id);
 
     let (to_org, to_pos) = match args.target.split_once(':') {
         Some((o, p)) => (o.to_string(), p.to_string()),
         None => (org.name.clone(), args.target.clone()),
     };
+    check_org_recipient_active(&config_dir, &org, &to_org, &to_pos, args.allow_inactive)?;
     let (clean_text, _) = neutralize_mentions(&args.text);
     let msg_id = Uuid::now_v7().to_string();
     let mut body = json!({
@@ -1647,5 +1720,65 @@ mod tests {
         assert_eq!(rows[0]["session_id"], "ses-1");
         assert_eq!(rows[0]["machine"], "mach-1");
         assert_eq!(rows[0]["holder"]["runtime"], "worker");
+    }
+
+    #[test]
+    fn rejects_inactive_recipients_with_redirect_hint_and_allows_override() {
+        let positions = vec![
+            crate::relay::PositionSpec {
+                org: "acme".into(),
+                name: "ci_keeper".into(),
+                session_id: String::new(),
+                runtime: "agent".into(),
+                machine: String::new(),
+                aliases: vec![],
+                status: "active".into(),
+                redirect_to: String::new(),
+            },
+            crate::relay::PositionSpec {
+                org: "acme".into(),
+                name: "runner_coord".into(),
+                session_id: String::new(),
+                runtime: "agent".into(),
+                machine: String::new(),
+                aliases: vec!["legacy_runner".into()],
+                status: "parked".into(),
+                redirect_to: "ci_keeper".into(),
+            },
+            crate::relay::PositionSpec {
+                org: "acme".into(),
+                name: "old_owner".into(),
+                session_id: String::new(),
+                runtime: "agent".into(),
+                machine: String::new(),
+                aliases: vec![],
+                status: "closed".into(),
+                redirect_to: String::new(),
+            },
+        ];
+
+        assert!(check_recipient_active(&positions, "ci_keeper", false).is_ok());
+        assert!(check_recipient_active(&positions, "founder", false).is_ok());
+
+        let err_redirect = check_recipient_active(&positions, "runner_coord", false)
+            .unwrap_err()
+            .to_string();
+        assert!(err_redirect.contains("parked"));
+        assert!(err_redirect.contains("ci_keeper"));
+
+        let err_alias = check_recipient_active(&positions, "legacy_runner", false)
+            .unwrap_err()
+            .to_string();
+        assert!(err_alias.contains("runner_coord"));
+        assert!(err_alias.contains("ci_keeper"));
+
+        let err_closed = check_recipient_active(&positions, "old_owner", false)
+            .unwrap_err()
+            .to_string();
+        assert!(err_closed.contains("closed"));
+        assert!(err_closed.contains("of who"));
+
+        assert!(check_recipient_active(&positions, "runner_coord", true).is_ok());
+        assert!(check_recipient_active(&positions, "old_owner", true).is_ok());
     }
 }
