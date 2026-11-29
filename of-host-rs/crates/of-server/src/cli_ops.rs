@@ -224,7 +224,8 @@ fn check_recipient_active(
     }
     let Some(spec) = positions
         .iter()
-        .find(|p| p.name == want || p.aliases.iter().any(|a| a == want))
+        .find(|p| p.name == want)
+        .or_else(|| positions.iter().find(|p| p.aliases.iter().any(|a| a == want)))
     else {
         return Ok(());
     };
@@ -1731,7 +1732,7 @@ mod tests {
                 session_id: String::new(),
                 runtime: "agent".into(),
                 machine: String::new(),
-                aliases: vec![],
+                aliases: vec!["runner_coord".into()],
                 status: "active".into(),
                 redirect_to: String::new(),
             },
