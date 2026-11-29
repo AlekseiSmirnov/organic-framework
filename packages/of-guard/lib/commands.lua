@@ -445,6 +445,7 @@ local function check_inner(cmd, rules, grants, ctx, depth)
   local cmd_rules = {}
   for _, r in ipairs((rules and rules.command_rules) or {}) do cmd_rules[#cmd_rules + 1] = r end
   for _, r in ipairs((rules and rules.deny_commands) or {}) do cmd_rules[#cmd_rules + 1] = r end
+  local checked_candidates = {}
 
   for _, seg in ipairs(split_segments(cmd)) do
     local toks, write_targets = tokenize(seg)
@@ -525,7 +526,8 @@ local function check_inner(cmd, rules, grants, ctx, depth)
         elseif arg:sub(1, 1) ~= "-" then
           candidate = arg
         end
-        if candidate and candidate ~= "" then
+        if candidate and candidate ~= "" and not checked_candidates[candidate] then
+          checked_candidates[candidate] = true
           local norm = paths.normalize_path(candidate, cwd, home)
           local hit = paths.match_any(norm, rules and rules.deny_read, home)
           if hit then

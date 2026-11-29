@@ -215,6 +215,7 @@ function M.door_plan(ctx)
           oauth_file = d.oauth_file,
           bearer_token_file = d.bearer_token_file,
           emit_tokens_dir = d.emit_tokens_dir or (state_dir .. "/doors/mcp/" .. name),
+          default_compat_path = d.default_compat_path,
           profiles = (#profiles > 0) and profiles or nil,
         }
       end

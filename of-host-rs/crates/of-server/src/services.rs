@@ -275,7 +275,8 @@ if [ \"${{OF_USE_PYTHON:-0}}\" != \"1\" ] && [ -x \"{of_rs}\" ]; then\n\
       for a in \"$@\"; do case \"$a\" in -h|--help|--taken|--all|--json) use_rs=0 ;; esac; done\n\
       [ \"$use_rs\" = \"1\" ] && exec \"{of_rs}\" cli \"$@\" ;;\n\
     ask)\n\
-      use_rs=1; for a in \"$@\"; do case \"$a\" in -h|--help|--amend|--task|--escalates|--yes|--command|--where|--file) use_rs=0 ;; esac; done\n\
+      use_rs=1; s=0\n\
+      for a in \"$@\"; do if [ \"$s\" = \"0\" ]; then s=1; continue; fi; case \"$a\" in --options|--options=*|--to|--to=*|--from|--from=*|--blocking|--tags|--tags=*|--due|--due=*|--org|--org=*) ;; -*) use_rs=0 ;; esac; done\n\
       [ \"$use_rs\" = \"1\" ] && exec \"{of_rs}\" cli \"$@\" ;;\n\
   esac\n\
 fi\n\

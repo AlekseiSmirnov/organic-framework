@@ -194,6 +194,10 @@ pub struct McpDoorSpec {
     pub bearer_token_file: Option<String>,
     #[serde(default)]
     pub emit_tokens_dir: Option<String>,
+    /// Optional loopback-only compatibility path (e.g. `"/mcp"`) that maps to the door's
+    /// `"default"` profile (still enforcing full tool policy + audit logging). Off by default.
+    #[serde(default)]
+    pub default_compat_path: Option<String>,
     #[serde(default)]
     pub profiles: Vec<McpProfileSpec>,
 }
@@ -2096,7 +2100,7 @@ async fn handle_mcp_door_request(
     headers: axum::http::HeaderMap,
     body: axum::body::Bytes,
 ) -> axum::response::Response {
-    use axum::http::{HeaderValue, StatusCode};
+    use axum::http::StatusCode;
     use axum::response::IntoResponse;
 
     let Some((_, bound)) = state.bindings.iter().find(|(k, _)| ct_eq(k.as_bytes(), door_token.as_bytes())) else {
@@ -2114,6 +2118,33 @@ async fn handle_mcp_door_request(
         });
         return (StatusCode::UNAUTHORIZED, "{\"error\":\"invalid door token\"}\n").into_response();
     };
+    handle_mcp_door_bound(Arc::clone(&state), bound, method, headers, body).await
+}
+
+async fn handle_mcp_door_default_compat(
+    State(state): State<Arc<McpDoorState>>,
+    method: axum::http::Method,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+
+    let Some((_, bound)) = state.bindings.iter().find(|(_, b)| b.identity == "default") else {
+        return (StatusCode::UNAUTHORIZED, "{\"error\":\"no default profile configured\"}\n").into_response();
+    };
+    handle_mcp_door_bound(Arc::clone(&state), bound, method, headers, body).await
+}
+
+async fn handle_mcp_door_bound(
+    state: Arc<McpDoorState>,
+    bound: &BoundMcpIdentity,
+    method: axum::http::Method,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    use axum::http::{HeaderValue, StatusCode};
+    use axum::response::IntoResponse;
 
     let mut rpc_method = String::new();
     let mut rpc_tool = String::new();
@@ -2377,9 +2408,18 @@ async fn start_mcp_door(spec: McpDoorSpec, org: String, stores: Arc<StoreDir>) -
         bindings,
     });
 
-    let router = axum::Router::new()
-        .route("/d/:door_token", axum::routing::any(handle_mcp_door_request))
-        .with_state(state);
+    let has_default_binding = state.bindings.iter().any(|(_, b)| b.identity == "default");
+    let mut router = axum::Router::new()
+        .route("/d/:door_token", axum::routing::any(handle_mcp_door_request));
+    if has_default_binding {
+        if let Some(ref cpath) = spec.default_compat_path {
+            let p = cpath.trim();
+            if p.starts_with('/') && !p.starts_with("/d/") && p != "/d" {
+                router = router.route(p, axum::routing::any(handle_mcp_door_default_compat));
+            }
+        }
+    }
+    let router = router.with_state(state);
 
     let listener = TcpListener::bind(bind_addr).await?;
     eprintln!(

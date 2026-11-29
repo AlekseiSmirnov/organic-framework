@@ -534,6 +534,8 @@ pub async fn cmd_ask(args: AskArgs) -> Result<()> {
 
     let mut payload = json!({
         "detected_by": "declared",
+        "source": "declared",
+        "from_position": pos,
         "to": to,
         "blocking": args.blocking,
         "text": clean_text,

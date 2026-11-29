@@ -173,7 +173,9 @@ def main():
                         for a in args[1:]))
                     or (verb == "send" and not any(a in ("-h", "--help", "--grant", "--file", "--dry-run") for a in args[1:]))
                     or (verb == "inbox" and "--mine" in args[1:] and not any(a in ("-h", "--help", "--taken", "--all", "--json") for a in args[1:]))
-                    or (verb == "ask" and not any(a in ("-h", "--help", "--amend", "--task", "--escalates", "--yes", "--command", "--where", "--file") for a in args[1:]))
+                    or (verb == "ask" and not any(
+                        a.startswith("-") and a.split("=", 1)[0] not in ("--options", "--to", "--from", "--blocking", "--tags", "--due", "--org")
+                        for a in args[1:]))
                 )
                 if native_ok and of_rs and os.path.isfile(of_rs):
                     env = dict(os.environ)

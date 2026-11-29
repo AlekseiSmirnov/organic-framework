@@ -1,15 +1,21 @@
 -- Pure-Lua glob & path matching for of-guard (expands ~, $HOME, ${HOME}).
+-- Memoizes compiled glob matchers and uses O(1) prefix/exact/basename fast paths
+-- so large heredoc/script commands stay well below the Lua sandbox instruction budget.
 local M = {}
+
+local COMPILE_CACHE = {}
 
 function M.expand_home(p, home)
   if type(p) ~= "string" then return "" end
   if home and home ~= "" then
-    local h = home
-    if #h > 1 then h = h:gsub("/+$", "") end
-    local h_esc = h:gsub("%%", "%%%%")
-    p = p:gsub("%${HOME}", h_esc):gsub("%$HOME([^A-Za-z0-9_])", h_esc .. "%1"):gsub("%$HOME$", h_esc)
-    if p == "~" then return h end
-    if p:sub(1, 2) == "~/" then return h .. p:sub(2) end
+    if p:find("~", 1, true) or p:find("$HOME", 1, true) or p:find("${HOME}", 1, true) then
+      local h = home
+      if #h > 1 then h = h:gsub("/+$", "") end
+      local h_esc = h:gsub("%%", "%%%%")
+      p = p:gsub("%${HOME}", h_esc):gsub("%$HOME([^A-Za-z0-9_])", h_esc .. "%1"):gsub("%$HOME$", h_esc)
+      if p == "~" then return h end
+      if p:sub(1, 2) == "~/" then return h .. p:sub(2) end
+    end
   end
   return p
 end
@@ -19,6 +25,11 @@ function M.normalize_path(p, cwd, home)
   p = M.expand_home(p, home)
   if p:sub(1, 1) ~= "/" and cwd and cwd ~= "" then
     p = cwd .. "/" .. p
+  end
+  -- Fast path: already canonical absolute path without //, /./, or /../
+  if p:sub(1, 1) == "/" and not p:find("//", 1, true) and not p:find("/.", 1, true) then
+    if #p > 1 and p:sub(-1) == "/" then return p:sub(1, -2) end
+    return p
   end
   local parts = {}
   for seg in p:gmatch("[^/]+") do
@@ -63,19 +74,71 @@ function M.glob_to_pattern(glob, home)
   return table.concat(out)
 end
 
-function M.match_glob(path, glob, home)
-  if type(path) ~= "string" or type(glob) ~= "string" then return false end
+local function compile_glob(glob, home)
+  local h = home or ""
+  local key = h .. "\0" .. glob
+  local cached = COMPILE_CACHE[key]
+  if cached then return cached end
+
+  local spec
+  local has_wild_fn = function(s) return s:find("*", 1, true) ~= nil or s:find("?", 1, true) ~= nil end
+
   if glob:sub(1, 3) == "**/" then
     local tail = glob:sub(4)
-    local tail_pat = M.glob_to_pattern(tail, home):sub(2)
-    return path:match("^" .. tail_pat) ~= nil or path:match("^.*/" .. tail_pat) ~= nil
+    if not tail:find("/", 1, true) then
+      if not has_wild_fn(tail) then
+        spec = { kind = "basename_exact", val = tail }
+      else
+        spec = { kind = "basename_pat", pat = M.glob_to_pattern(tail, home) }
+      end
+    else
+      local tail_pat = M.glob_to_pattern(tail, home):sub(2)
+      spec = { kind = "star_prefix", p1 = "^" .. tail_pat, p2 = "^.*/" .. tail_pat }
+    end
+  elseif glob:sub(-3) == "/**" then
+    local base_glob = M.expand_home(glob:sub(1, -4), home)
+    if not has_wild_fn(base_glob) then
+      if #base_glob > 1 then base_glob = base_glob:gsub("/+$", "") end
+      spec = { kind = "prefix", val = base_glob, slash = base_glob .. "/", slen = #base_glob + 1 }
+    else
+      local base_pat = M.glob_to_pattern(base_glob, home):sub(1, -2)
+      spec = { kind = "star_suffix", p1 = base_pat .. "$", p2 = base_pat .. "/.*$" }
+    end
+  else
+    local expanded = M.expand_home(glob, home)
+    if not has_wild_fn(expanded) then
+      spec = { kind = "exact", val = expanded }
+    else
+      spec = { kind = "pattern", pat = M.glob_to_pattern(glob, home) }
+    end
   end
-  if glob:sub(-3) == "/**" then
-    local base_glob = glob:sub(1, -4)
-    local base_pat = M.glob_to_pattern(base_glob, home):sub(1, -2) -- drop trailing "$"
-    return path:match(base_pat .. "$") ~= nil or path:match(base_pat .. "/.*$") ~= nil
+
+  COMPILE_CACHE[key] = spec
+  return spec
+end
+
+function M.match_glob(path, glob, home)
+  if type(path) ~= "string" or type(glob) ~= "string" then return false end
+  local spec = compile_glob(glob, home)
+  local k = spec.kind
+  if k == "exact" then
+    return path == spec.val
+  elseif k == "prefix" then
+    return path == spec.val or path:sub(1, spec.slen) == spec.slash
+  elseif k == "basename_exact" then
+    local base = path:match("([^/]+)$") or path
+    return base == spec.val
+  elseif k == "basename_pat" then
+    local base = path:match("([^/]+)$") or path
+    return base:match(spec.pat) ~= nil
+  elseif k == "pattern" then
+    return path:match(spec.pat) ~= nil
+  elseif k == "star_prefix" then
+    return path:match(spec.p1) ~= nil or path:match(spec.p2) ~= nil
+  elseif k == "star_suffix" then
+    return path:match(spec.p1) ~= nil or path:match(spec.p2) ~= nil
   end
-  return path:match(M.glob_to_pattern(glob, home)) ~= nil
+  return false
 end
 
 function M.match_any(path, globs, home)
