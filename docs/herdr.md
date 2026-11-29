@@ -162,6 +162,14 @@ starts. The plugin is the folder `herdr-plugin/` (manifest `herdr-plugin.toml`, 
   (`python3 bin/of_herdr_plugin.py configure`, or `of init`): it rewrites only the log path in OF's own binding. Its
   CLI cannot open a
   plugin pane as a popup (`--placement` lacks `popup`), although the socket API and the manifest can.
+- **Saved machines: the standard way to reach remote herdr hosts.** Add each remote contour once with
+  `herdr machine add <ssh-host> --label <org> --remote-session default` so it stays in the herdr sidebar across
+  sessions ([`remote-access.md`](remote-access.md), [`contours.md`](contours.md) §1). Check or manage saved entries
+  with `herdr machine status`, `herdr machine reconnect <label>`, and `herdr machine disable` / `remove`. Use
+  `herdr --remote <ssh-host>` only for an ad-hoc / one-off attach without saving a sidebar entry. On hardened hosts
+  behind the SSH forced-command gate (`of-herdr-gate`), the gate allowlists exact SHA-256 hashes of `herdr`'s probe
+  scripts and bridges for the contour user's `default` session — including `herdr machine add`, `status`, `reconnect`,
+  and the live sidebar bridge (`--idle-timeout-v1`) — and refuses arbitrary commands or non-default `--session` names.
 - **Keys and popups with a saved machine** (`herdr machine add`; read in herdr 0.9.5's source, not run: hand-over
   830275c0). One herdr window shows one server's tab at a time: the laptop's own or one saved machine's. The sidebar
   lists them all. A custom command, such as prefix+a, is the command of the server on screen, taken from its own
@@ -177,8 +185,9 @@ starts. The plugin is the folder `herdr-plugin/` (manifest `herdr-plugin.toml`, 
   - **A saved machine** (`herdr machine add`) **or `herdr --remote`** runs the client on the laptop. The selection
     is read from the other machine and written on the laptop, and so is a program's OSC 52 from the machine on
     screen (`src/client/shell/actions.rs`, `SelectionCopy`; `src/client/endpoint/message_policy.rs`). The copy lands
-    on the laptop's clipboard. This is the way to attach to the agent host: with `herdr --remote` from the laptop,
-    copies landed there (the founder, on the agent host, 2026-11-20; `of_agent-server`, message `01a1f5f7-2380`).
+    on the laptop's clipboard. This is the way to attach to an agent host: with a saved machine (`herdr machine add`)
+    — or `herdr --remote` for an ad-hoc attach — from the laptop, copies land there (the founder, on the agent host,
+    2026-11-20; `of_agent-server`, message `01a1f5f7-2380`).
   - **`ssh host`, then `herdr` there** runs the client on the host. It sends the copy to the terminal as OSC 52 only
     when `SSH_CONNECTION` or `SSH_TTY` is set, or when the host's own clipboard tools fail. Otherwise it writes the
     host's clipboard: on Linux, `wl-copy` with `WAYLAND_DISPLAY`, or `xclip` or `xsel` with `DISPLAY`

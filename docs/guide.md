@@ -61,7 +61,7 @@ What an agent runs, not you: `of ask` (a card to its owner), `of status` (where 
 ## 5. Where it runs
 
 - **Profile 1, one machine** (the quickstart): the client, the hooks and of-server with SQLite on your machine.
-- **Profile 2, your own server on a VM:** several machines and people share one server. Tested in the lab; see [`server.md`](server.md) and [`server-several-machines.md`](server-several-machines.md).
+- **Profile 2, your own server on a VM:** several machines and people share one server. Tested in the lab; see [`server.md`](server.md) and [`server-several-machines.md`](server-several-machines.md). On a dedicated agent host with one OS contour per organization, reach each contour's herdr server from your laptop as a saved machine (`herdr machine add <ssh-host> --label <org> --remote-session default`, or `herdr --remote <ssh-host>` for a one-off attach; [`remote-access.md`](remote-access.md), [`contours.md`](contours.md)).
 - **Profiles 3 and 4**, a scalable deployment and Organic Framework Cloud, are designed, not built.
 
 ## 6. Read next

@@ -42,16 +42,27 @@ The owner works with the organization from wherever he is. herdr is built for th
 When the agents move to their own machine (organic-framework-build reports/agent-server-migration-plan-2026-11-11.md §9), each organization's agents run as their own macOS user, for example `of` and `acme`, and the owner's admin user, `alex` here, holds no agent. Each organization user has **its own herdr server**, so no organization can type into another's panes, and its own OF plane: listener, pulse, asks popup and health, set up by `deploy/host/plane.py` (`of_platform`) beside the server side of `deploy/host/setup.py` (`of_server`). Each user's popup shows only its own organization's asks, and each organization has its own desk. The owner's own machine, which holds no position, shows every organization's asks in one questions panel ([`server-several-machines.md`](server-several-machines.md) §4.9).
 
 1. **SSH for three users, keys only.** In the drop-in file of step 2 above: `AllowUsers alex of acme`. Each organization user's `~/.ssh/authorized_keys` holds the owner's device keys, one line per device, as in step 3.
-2. **From the laptop: two saved machines in one herdr window.**
+2. **From the laptop: saved machines in one herdr window (recommended standard).** Add each remote contour as a saved Herdr machine:
    ```
-   herdr machine add of@agents-host --label of
-   herdr machine add acme@agents-host --label acme
+   herdr machine add <ssh-host> --label <org> --remote-session default
    ```
-   Both servers then show in the laptop's herdr sidebar, each with its workspaces, agents and popup. `herdr machine status` checks them without asking for a password.
+   For example, for two contours on an agent host:
+   ```
+   herdr machine add of@agents-host --label of --remote-session default
+   herdr machine add acme@agents-host --label acme --remote-session default
+   ```
+   Both servers then stay in the laptop's herdr sidebar, each with its workspaces, agents and popup. Manage saved machines with:
+   - `herdr machine status` — check connectivity without prompting for authentication;
+   - `herdr machine reconnect <label>` — re-authenticate interactively and verify connectivity;
+   - `herdr machine disable <label>` / `herdr machine remove <label>` — pause or remove an entry.
+
+   For a one-off / ad-hoc attach without saving a sidebar entry, use `herdr --remote <ssh-host>`.
+
+   **Hardened hosts (`of-herdr-gate`).** When a contour user's `authorized_keys` line uses a forced-command gate (`restrict,command="/usr/local/libexec/of-herdr-gate"`, [`contours.md`](contours.md) §1), the gate allowlists exact SHA-256 hashes of `herdr`'s own probe scripts and bridges for the `default` session — covering `herdr machine add` (session discovery and stopped-server bootstrap), `herdr machine status`, `herdr machine reconnect` (`exit` auth check), and the live sidebar bridge (`remote-client-bridge --idle-timeout-v1`). Arbitrary commands, unknown scripts, and non-default `--session` names are refused; update the gate's allowlist before upgrading `herdr` on either side.
 3. **From the phone: one attach that shows both.** The phone attaches to `alex@agents-host` and runs `herdr`. Under `alex`, the two organizations are saved machines on the same host:
    ```
-   herdr machine add of@localhost --label of
-   herdr machine add acme@localhost --label acme
+   herdr machine add of@localhost --label of --remote-session default
+   herdr machine add acme@localhost --label acme --remote-session default
    ```
    They log in with a key of `alex`'s on the host, made for this alone (`ssh-keygen -t ed25519 -f ~/.ssh/agents-host-local`), whose public half is in `of`'s and `acme`'s `authorized_keys` with the comment `alex on agents-host, for herdr saved machines`. Deleting those lines cuts the phone's path to the agents without touching the laptop's.
 4. **Mosh** for both paths: `brew install mosh` on the host, as for one machine.
