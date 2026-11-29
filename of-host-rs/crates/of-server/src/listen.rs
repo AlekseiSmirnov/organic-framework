@@ -1004,7 +1004,7 @@ fn run_job_child(spec: &JobSpec, state_dir: &Path) -> Result<i32> {
     if spec.cmd.is_empty() {
         return Ok(0);
     }
-    // Optional non-overlapping lock check using O_CREAT + flock via simple pidfile/flock
+    // Optional non-overlapping lock check using flock(2) LOCK_EX | LOCK_NB.
     let _lock_guard = if let Some(ref lf) = spec.lock_file {
         let lp = if Path::new(lf).is_absolute() {
             PathBuf::from(lf)
@@ -1016,6 +1016,19 @@ fn run_job_child(spec: &JobSpec, state_dir: &Path) -> Result<i32> {
             .create(true)
             .mode(0o600)
             .open(&lp)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            extern "C" {
+                fn flock(fd: i32, operation: i32) -> i32;
+            }
+            const LOCK_EX: i32 = 2;
+            const LOCK_NB: i32 = 4;
+            if unsafe { flock(f.as_raw_fd(), LOCK_EX | LOCK_NB) } != 0 {
+                // Another instance holds the lock; skip cleanly without overlap.
+                return Ok(0);
+            }
+        }
         Some(f)
     } else {
         None
@@ -1203,7 +1216,7 @@ fn run_screen_check(conn: &Connection, sc: &ScreenCheckSpec) -> Result<()> {
             continue;
         }
         let Ok(scr_out) = Command::new(&sc.terminal_bin)
-            .args(["pane", "read", pane, "--source", "visible", "--lines", "40"])
+            .args(["pane", "read", pane, "--source", "recent", "--lines", "40"])
             .env("OF_AUTOMATION", "1")
             .env("SSH_AUTH_SOCK", "")
             .output()
@@ -1322,7 +1335,7 @@ pub fn run_lua_view(conn: &Connection, state_dir: &Path, lv: &LuaViewSpec, top: 
             "SELECT event_id, ts, name, session_id, position, source, org, payload, host_id \
              FROM event WHERE rowid <= ? AND name IN ({placeholders}) ORDER BY ts, event_id"
         );
-        let mut events = Vec::new();
+        let mut raw_rows: Vec<(String, String, String, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>)> = Vec::new();
         {
             let mut stmt = conn.prepare(&sql)?;
             let mut dyn_params: Vec<rusqlite::types::Value> = Vec::with_capacity(names.len() + 1);
@@ -1344,25 +1357,67 @@ pub fn run_lua_view(conn: &Connection, state_dir: &Path, lv: &LuaViewSpec, top: 
                 ))
             })?;
             for item in rows.flatten() {
-                let (eid, ts, name, sid, pos, src_s, org, pl_s, host) = item;
-                let pl: Value = pl_s
-                    .as_deref()
-                    .and_then(|s| serde_json::from_str(s).ok())
-                    .unwrap_or_else(|| json!({}));
-                let mut ev = json!({
-                    "event_id": eid,
-                    "ts": ts,
-                    "name": name,
-                    "session_id": sid,
-                    "position": pos,
-                    "source": src_s,
-                    "org": org,
-                    "payload": pl,
-                    "host_id": host,
-                });
-                strip_nulls(&mut ev);
-                events.push(ev);
+                raw_rows.push(item);
             }
+        }
+        // Prune high-volume turn/session lifecycle rows that cannot affect any card:
+        // - `of.turn_end` only closes `of.permission_request` sessions
+        // - `of.human_prompt` / `of.session_end` only affect sessions that have an ask/permission
+        // And strip unused large payload fields so large stores stay well under Lua VM memory/budget limits.
+        let mut perm_sessions: HashSet<String> = HashSet::new();
+        let mut ask_sessions: HashSet<String> = HashSet::new();
+        for (_, _, name, sid, _, _, _, _, _) in &raw_rows {
+            if let Some(ref s) = sid {
+                if name == "of.permission_request" {
+                    perm_sessions.insert(s.clone());
+                    ask_sessions.insert(s.clone());
+                } else if name == "of.agent_question" {
+                    ask_sessions.insert(s.clone());
+                }
+            }
+        }
+        let mut events = Vec::new();
+        for (eid, ts, name, sid, pos, src_s, org, pl_s, host) in raw_rows {
+            if name == "of.turn_end" {
+                let keep = sid.as_deref().map(|s| perm_sessions.contains(s)).unwrap_or(false);
+                if !keep {
+                    continue;
+                }
+            } else if name == "of.human_prompt" || name == "of.session_end" {
+                let keep = sid.as_deref().map(|s| ask_sessions.contains(s)).unwrap_or(false);
+                if !keep {
+                    continue;
+                }
+            }
+            let pl: Value = if name == "of.turn_end" || name == "of.session_end" {
+                json!({})
+            } else if name == "of.human_prompt" {
+                let origin = pl_s
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                    .and_then(|v| v.get("origin").and_then(|o| o.as_str()).map(String::from));
+                match origin {
+                    Some(o) => json!({ "origin": o }),
+                    None => json!({}),
+                }
+            } else {
+                pl_s.as_deref()
+                    .and_then(|s| serde_json::from_str(s).ok())
+                    .unwrap_or_else(|| json!({}))
+            };
+            let mut ev = json!({
+                "event_id": eid,
+                "ts": ts,
+                "name": name,
+                "session_id": sid,
+                "position": pos,
+                "source": src_s,
+                "org": org,
+                "payload": pl,
+                "host_id": host,
+            });
+            strip_nulls(&mut ev);
+            events.push(ev);
         }
         let out = eval_call(BTreeMap::new(), &src, &lv.function, &[Value::Array(events)])?;
         let asks = out

@@ -118,7 +118,40 @@ fn probe_heartbeat(
     true
 }
 
-fn systemd_main_pid(unit: &str) -> Option<u32> {
+#[cfg(target_os = "macos")]
+fn current_uid() -> u32 {
+    extern "C" {
+        fn getuid() -> u32;
+    }
+    unsafe { getuid() }
+}
+
+#[cfg(target_os = "macos")]
+fn service_main_pid(unit: &str) -> Option<u32> {
+    let target = format!("gui/{}/{}", current_uid(), unit);
+    let out = Command::new("launchctl")
+        .args(["print", &target])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("pid = ") {
+            if let Ok(pid) = rest.trim().parse::<u32>() {
+                if pid > 0 {
+                    return Some(pid);
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(target_os = "macos"))]
+fn service_main_pid(unit: &str) -> Option<u32> {
     let out = Command::new("systemctl")
         .args(["--user", "show", unit, "--property=MainPID", "--value"])
         .output()
@@ -133,6 +166,31 @@ fn systemd_main_pid(unit: &str) -> Option<u32> {
     } else {
         Some(pid)
     }
+}
+
+#[cfg(target_os = "macos")]
+fn restart_service(unit: &str) -> Result<()> {
+    let target = format!("gui/{}/{}", current_uid(), unit);
+    let status = Command::new("launchctl")
+        .args(["kickstart", "-k", &target])
+        .status()
+        .with_context(|| format!("running launchctl kickstart -k {target}"))?;
+    if !status.success() {
+        bail!("launchctl exited with {:?}", status.code());
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn restart_service(unit: &str) -> Result<()> {
+    let status = Command::new("systemctl")
+        .args(["--user", "restart", unit])
+        .status()
+        .with_context(|| format!("running systemctl --user restart {unit}"))?;
+    if !status.success() {
+        bail!("systemctl exited with {:?}", status.code());
+    }
+    Ok(())
 }
 
 fn save_watch_state(path: &Path, st: &WatchState) -> Result<()> {
@@ -278,17 +336,8 @@ pub fn run_watchdog(opts: WatchdogOpts) -> Result<()> {
             false
         }
     };
-    let pid_fn = || systemd_main_pid(&opts.unit);
-    let restart_fn = || {
-        let status = Command::new("systemctl")
-            .args(["--user", "restart", &opts.unit])
-            .status()
-            .with_context(|| format!("running systemctl --user restart {}", opts.unit))?;
-        if !status.success() {
-            bail!("systemctl exited with {:?}", status.code());
-        }
-        Ok(())
-    };
+    let pid_fn = || service_main_pid(&opts.unit);
+    let restart_fn = || restart_service(&opts.unit);
     let res = eval_watchdog(&opts, now, probe_fn, pid_fn, restart_fn)?;
     println!("{res}");
     Ok(())

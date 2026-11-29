@@ -500,6 +500,105 @@ fn auth_machine(db: &Arc<Mutex<Connection>>, headers: &HeaderMap) -> Option<Mach
     })
 }
 
+fn migrate_server_db(conn: &Connection, state_dir: &Path) -> Result<()> {
+    // 1. Idempotent column migrations for legacy v1 server.db schemas.
+    let msg_cols: HashSet<String> = conn
+        .prepare("PRAGMA table_info(messages)")?
+        .query_map([], |r| r.get::<_, String>(1))?
+        .filter_map(|x| x.ok())
+        .collect();
+    if !msg_cols.contains("moved_from") {
+        conn.execute("ALTER TABLE messages ADD COLUMN moved_from TEXT", [])?;
+    }
+    if !msg_cols.contains("moved_by") {
+        conn.execute("ALTER TABLE messages ADD COLUMN moved_by TEXT", [])?;
+    }
+
+    // 2. Auto-seed card_seeds for legacy orgs already present in `coord` that have no seed yet.
+    let existing_orgs: Vec<String> = conn
+        .prepare("SELECT DISTINCT org FROM coord WHERE org IS NOT NULL AND org != ''")?
+        .query_map([], |r| r.get::<_, String>(0))?
+        .filter_map(|x| x.ok())
+        .collect();
+    if existing_orgs.is_empty() {
+        return Ok(());
+    }
+
+    // Load optional legacy parent ask-refs.json ({ "PREFIX": highest_num }) as floor hints.
+    let mut local_floors: HashMap<String, i64> = HashMap::new();
+    if let Some(parent) = state_dir.parent() {
+        let refs_path = parent.join("ask-refs.json");
+        if let Ok(raw) = fs::read_to_string(&refs_path) {
+            if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&raw) {
+                for (k, v) in map {
+                    if let Some(n) = v.as_i64() {
+                        if !k.is_empty() && n >= 0 {
+                            local_floors.insert(k, n);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let ts = now_iso();
+    for org in existing_orgs {
+        let has_seed: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM card_seeds WHERE org = ?1",
+                params![org],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if has_seed > 0 {
+            continue;
+        }
+        // Scan existing coord records for this org to find highest PREFIX-NUM refs.
+        let mut by_prefix: HashMap<String, i64> = HashMap::new();
+        if let Ok(mut st) = conn.prepare("SELECT record FROM coord WHERE org = ?1") {
+            if let Ok(rows) = st.query_map(params![org], |r| r.get::<_, String>(0)) {
+                for raw in rows.flatten() {
+                    if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                        for key in ["ref", "card_ref"] {
+                            if let Some(s) = v.get(key).and_then(|x| x.as_str()) {
+                                if let Some((p, num_s)) = s.rsplit_once('-') {
+                                    if !p.is_empty() {
+                                        if let Ok(n) = num_s.parse::<i64>() {
+                                            let e = by_prefix.entry(p.to_string()).or_insert(0);
+                                            if n > *e {
+                                                *e = n;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Merge matching floors from ask-refs.json and seed wildcard fallback.
+        for (p, n) in &local_floors {
+            let e = by_prefix.entry(p.clone()).or_insert(0);
+            if *n > *e {
+                *e = *n;
+            }
+        }
+        let max_all = by_prefix.values().copied().max().unwrap_or(0);
+        for (p, n) in by_prefix {
+            let _ = conn.execute(
+                "INSERT OR IGNORE INTO card_seeds (org, prefix, highest, at, by) VALUES (?1, ?2, ?3, ?4, 'migration')",
+                params![org, p, n, ts],
+            );
+        }
+        let _ = conn.execute(
+            "INSERT OR IGNORE INTO card_seeds (org, prefix, highest, at, by) VALUES (?1, '*', ?2, ?3, 'migration')",
+            params![org, max_all, ts],
+        );
+    }
+    Ok(())
+}
+
 pub fn open_server_db(state_dir: &Path) -> Result<Connection> {
     fs::create_dir_all(state_dir)?;
     #[cfg(unix)]
@@ -516,6 +615,7 @@ pub fn open_server_db(state_dir: &Path) -> Result<Connection> {
     }
     conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=10000;")?;
     conn.execute_batch(DDL)?;
+    migrate_server_db(&conn, state_dir)?;
     Ok(conn)
 }
 

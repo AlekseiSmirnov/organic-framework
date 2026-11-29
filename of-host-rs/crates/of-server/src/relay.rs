@@ -789,14 +789,35 @@ impl CoordHttpClient {
                     return Err(anyhow!("unsupported route {r:?}"));
                 }
             } else {
-                let tcp = TcpStream::connect((parsed.host.as_str(), parsed.port)).await?;
-                if parsed.https {
-                    let conn = self.tls_connector(&parsed.host, parsed.port)?;
-                    let sni = make_server_name(&parsed.host)?;
-                    let tls = conn.connect(sni, tcp).await?;
-                    http1_exchange(tls, method, &host_hdr, &full_path, token, body_bytes.as_deref()).await?
+                // Inside a network-sandboxed runtime (`SANDBOX_RUNTIME=1`), direct loopback TCP may be blocked
+                // while an environment HTTP proxy allows local requests. Route plain HTTP loopback calls via
+                // HTTP_PROXY/http_proxy in that case (ignoring NO_PROXY for this request).
+                let is_loopback = matches!(parsed.host.as_str(), "127.0.0.1" | "localhost" | "::1");
+                let sandbox_proxy = if !parsed.https
+                    && is_loopback
+                    && std::env::var("SANDBOX_RUNTIME").ok().as_deref() == Some("1")
+                {
+                    std::env::var("HTTP_PROXY")
+                        .or_else(|_| std::env::var("http_proxy"))
+                        .ok()
+                        .and_then(|u| parse_base_url(&u).ok())
                 } else {
-                    http1_exchange(tcp, method, &host_hdr, &full_path, token, body_bytes.as_deref()).await?
+                    None
+                };
+                if let Some(proxy) = sandbox_proxy {
+                    let tcp = TcpStream::connect((proxy.host.as_str(), proxy.port)).await?;
+                    let abs_uri = format!("http://{}:{}{}", parsed.host, parsed.port, full_path);
+                    http1_exchange(tcp, method, &host_hdr, &abs_uri, token, body_bytes.as_deref()).await?
+                } else {
+                    let tcp = TcpStream::connect((parsed.host.as_str(), parsed.port)).await?;
+                    if parsed.https {
+                        let conn = self.tls_connector(&parsed.host, parsed.port)?;
+                        let sni = make_server_name(&parsed.host)?;
+                        let tls = conn.connect(sni, tcp).await?;
+                        http1_exchange(tls, method, &host_hdr, &full_path, token, body_bytes.as_deref()).await?
+                    } else {
+                        http1_exchange(tcp, method, &host_hdr, &full_path, token, body_bytes.as_deref()).await?
+                    }
                 }
             };
             let val: Value = serde_json::from_slice(&resp_bytes).unwrap_or_else(|_| {
@@ -1266,6 +1287,147 @@ fn update_heartbeat(state_dir: &Path, ticks: &Arc<Mutex<HashMap<String, f64>>>, 
     );
 }
 
+/// Load pull-only positions (`<state_dir>/relay-pull-only.json`) that must never be typed into.
+/// Returns `Err` if the file exists but cannot be read or parsed (caller fails closed for safety).
+fn load_pull_only(state_dir: &Path) -> Result<HashSet<String>> {
+    let path = state_dir.join("relay-pull-only.json");
+    if !path.exists() {
+        return Ok(HashSet::new());
+    }
+    let raw = fs::read_to_string(&path)
+        .with_context(|| format!("reading {}", path.display()))?;
+    let v: Value = serde_json::from_str(&raw)
+        .with_context(|| format!("parsing {}", path.display()))?;
+    let mut out = HashSet::new();
+    let arr = if let Some(a) = v.as_array() {
+        a
+    } else if let Some(a) = v.get("positions").and_then(|x| x.as_array()) {
+        a
+    } else {
+        anyhow::bail!("relay-pull-only.json must be an array or object with 'positions' array");
+    };
+    for item in arr {
+        if let Some(s) = item.as_str() {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                out.insert(trimmed.to_string());
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Strip ANSI CSI/OSC escape sequences for terminal screen inspection.
+fn strip_ansi_escapes(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b && i + 1 < bytes.len() {
+            match bytes[i + 1] {
+                b'[' => {
+                    i += 2;
+                    while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
+                        i += 1;
+                    }
+                    if i < bytes.len() {
+                        i += 1;
+                    }
+                    continue;
+                }
+                b']' => {
+                    i += 2;
+                    while i < bytes.len() {
+                        if bytes[i] == 0x07 {
+                            i += 1;
+                            break;
+                        }
+                        if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                            i += 2;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    continue;
+                }
+                _ => {
+                    i += 2;
+                    continue;
+                }
+            }
+        }
+        if let Some(ch) = input[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+/// Detect active approval / confirmation dialogs in recent pane output so relay never types over them.
+fn pane_has_blocking_dialog(plain: &str) -> bool {
+    let lower = plain.to_ascii_lowercase();
+    for needle in [
+        "do you want to proceed?",
+        "would you like to ",
+        "allow once",
+        "yes, allow",
+        "esc to cancel",
+        "enter to confirm",
+        "press enter to confirm",
+    ] {
+        if lower.contains(needle) {
+            return true;
+        }
+    }
+    for line in plain.lines() {
+        let t = line.trim_start();
+        if let Some(rest) = t.strip_prefix("› ") {
+            let mut chars = rest.chars().peekable();
+            let mut has_digit = false;
+            while matches!(chars.peek(), Some(c) if c.is_ascii_digit()) {
+                has_digit = true;
+                chars.next();
+            }
+            if has_digit && chars.next() == Some('.') && chars.next() == Some(' ') {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Read the live bottom of a pane (`--source recent --lines 60 --format ansi`) before typing.
+/// Fails closed (returns `Err`) if the pane cannot be read or is showing a blocking dialog.
+async fn check_pane_ready(terminal_bin: &str, pane: &str) -> Result<(), String> {
+    let read_res = TokioCommand::new(terminal_bin)
+        .args(["pane", "read", pane, "--source", "recent", "--lines", "60", "--format", "ansi"])
+        .env("OF_AUTOMATION", "1")
+        .env("SSH_AUTH_SOCK", "")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .await;
+    let raw = match read_res {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).to_string(),
+        Ok(o) => {
+            let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+            return Err(format!("pane cannot be read ({err})"));
+        }
+        Err(e) => return Err(format!("pane read spawn failed: {e}")),
+    };
+    let plain = strip_ansi_escapes(&raw);
+    if plain.trim().is_empty() {
+        return Err("pane cannot be read (empty output)".into());
+    }
+    if pane_has_blocking_dialog(&plain) {
+        return Err("pane showing approval or confirmation dialog".into());
+    }
+    Ok(())
+}
+
 async fn deliver_to_pane(
     terminal_bin: &str,
     pane: &str,
@@ -1313,6 +1475,11 @@ async fn deliver_to_pane(
             return ("failed", format!("terminal wait failed: {err}"));
         }
         Err(e) => return ("failed", format!("terminal wait spawn failed: {e}")),
+    }
+
+    // Never type blindly into an unreadable pane or over an approval dialog.
+    if let Err(reason) = check_pane_ready(terminal_bin, pane).await {
+        return ("deferred", reason);
     }
 
     let (clean_text, _mentions) = neutralize_mentions(text);
@@ -1652,11 +1819,65 @@ pub async fn run_relay(opts: RelayOpts) -> Result<()> {
                             by_to.entry(to).or_default().push(m);
                         }
 
+                        let pull_only_res = load_pull_only(&st_dir);
                         for (to, batch) in by_to {
+                            if let Err(ref e) = pull_only_res {
+                                eprintln!("of-relay-rs: malformed relay-pull-only.json, deferring {to}: {e}");
+                                for m in &batch {
+                                    let mid = m.get("msg_id").and_then(|v| v.as_str()).unwrap_or("");
+                                    let _ = client_c
+                                        .authed(
+                                            "POST",
+                                            &format!("/v1/messages/{mid}/ack"),
+                                            Some(&json!({ "status": "deferred", "retry_after": 60, "reason": "malformed relay-pull-only.json" })),
+                                            15,
+                                        )
+                                        .await;
+                                }
+                                continue;
+                            }
+                            if let Ok(ref pull_only) = pull_only_res {
+                                if pull_only.contains(&to) {
+                                    for m in &batch {
+                                        let mid = m.get("msg_id").and_then(|v| v.as_str()).unwrap_or("");
+                                        let _ = client_c
+                                            .authed(
+                                                "POST",
+                                                &format!("/v1/messages/{mid}/ack"),
+                                                Some(&json!({ "status": "deferred", "retry_after": 300, "reason": "pull-only position" })),
+                                                15,
+                                            )
+                                            .await;
+                                    }
+                                    continue;
+                                }
+                            }
                             let Some(target) = snapshot.get(&to) else {
+                                for m in &batch {
+                                    let mid = m.get("msg_id").and_then(|v| v.as_str()).unwrap_or("");
+                                    let _ = client_c
+                                        .authed(
+                                            "POST",
+                                            &format!("/v1/messages/{mid}/ack"),
+                                            Some(&json!({ "status": "deferred", "retry_after": 60, "reason": "no live holder" })),
+                                            15,
+                                        )
+                                        .await;
+                                }
                                 continue;
                             };
                             let Some(ref pane) = target.pane else {
+                                for m in &batch {
+                                    let mid = m.get("msg_id").and_then(|v| v.as_str()).unwrap_or("");
+                                    let _ = client_c
+                                        .authed(
+                                            "POST",
+                                            &format!("/v1/messages/{mid}/ack"),
+                                            Some(&json!({ "status": "deferred", "retry_after": 60, "reason": "holder has no pane" })),
+                                            15,
+                                        )
+                                        .await;
+                                }
                                 continue;
                             };
                             let joined_text = batch

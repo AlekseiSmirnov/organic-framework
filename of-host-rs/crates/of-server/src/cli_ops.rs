@@ -744,6 +744,7 @@ pub async fn cmd_ask(args: AskArgs) -> Result<()> {
 pub struct AsksArgs {
     pub chat: bool,
     pub all: bool,
+    pub json: bool,
     pub org: Option<String>,
 }
 
@@ -843,6 +844,61 @@ pub fn cmd_asks(args: AsksArgs) -> Result<()> {
         return Ok(());
     }
 
+    if args.json {
+        let sql = if args.all {
+            "SELECT event_id, COALESCE(json_extract(ask, '$.ref'), substr(event_id, -8)), COALESCE(position, ''), \
+             COALESCE(state, ''), COALESCE(to_, ''), ts, COALESCE(text, ''), COALESCE(org, ''), COALESCE(kind, ''), ask \
+             FROM view_asks ORDER BY ts DESC LIMIT 200"
+        } else {
+            "SELECT event_id, COALESCE(json_extract(ask, '$.ref'), substr(event_id, -8)), COALESCE(position, ''), \
+             COALESCE(state, ''), COALESCE(to_, ''), ts, COALESCE(text, ''), COALESCE(org, ''), COALESCE(kind, ''), ask \
+             FROM view_asks WHERE state IN ('open', 'escalated', 'claimed') ORDER BY ts ASC"
+        };
+        let mut stmt = conn.prepare(sql)?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, String>(7)?,
+                r.get::<_, String>(8)?,
+                r.get::<_, Option<String>>(9)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows.flatten() {
+            let (eid, card_ref, pos, st, to, ts, text, row_org, kind, ask_s) = row;
+            if let Some(ref want_org) = args.org {
+                if row_org != *want_org {
+                    continue;
+                }
+            }
+            let mut item: Value = ask_s
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok())
+                .filter(|v: &Value| v.is_object())
+                .unwrap_or_else(|| json!({}));
+            if let Some(obj) = item.as_object_mut() {
+                obj.entry("event_id").or_insert_with(|| Value::String(eid));
+                obj.entry("ref").or_insert_with(|| Value::String(card_ref));
+                obj.entry("position").or_insert_with(|| Value::String(pos));
+                obj.entry("state").or_insert_with(|| Value::String(st));
+                obj.entry("to").or_insert_with(|| Value::String(to));
+                obj.entry("ts").or_insert_with(|| Value::String(ts));
+                obj.entry("text").or_insert_with(|| Value::String(text));
+                obj.entry("org").or_insert_with(|| Value::String(row_org));
+                obj.entry("kind").or_insert_with(|| Value::String(kind));
+            }
+            out.push(item);
+        }
+        outln(&serde_json::to_string_pretty(&out)?);
+        return Ok(());
+    }
+
     let sql = if args.all {
         "SELECT COALESCE(json_extract(ask, '$.ref'), substr(event_id, -8)), COALESCE(position, ''), \
          COALESCE(state, ''), COALESCE(to_, ''), ts, substr(COALESCE(text, ''), 1, 100), COALESCE(org, '') \
@@ -889,6 +945,7 @@ pub struct SendArgs {
     pub from: Option<String>,
     pub reply_to: Option<String>,
     pub fyi: bool,
+    pub urgent: bool,
     pub org: Option<String>,
     pub allow_inactive: bool,
 }
@@ -897,7 +954,25 @@ pub async fn cmd_send(args: SendArgs) -> Result<()> {
     let config_dir = default_config_dir();
     let state_dir = default_state_dir();
     let org = resolve_org(&config_dir, args.org.as_deref())?;
+    // Refuse `--from` spoofing when called interactively inside an agent session holding a position.
+    let automation = std::env::var("OF_AUTOMATION").ok().as_deref() == Some("1");
+    if !automation {
+        if let Ok(held_pos) = std::env::var("OF_POSITION") {
+            let held = held_pos.trim();
+            if !held.is_empty() {
+                if let Some(ref explicit) = args.from {
+                    let want = explicit.trim();
+                    let want_bare = want.split_once(':').map(|(_, p)| p).unwrap_or(want);
+                    let held_bare = held.split_once(':').map(|(_, p)| p).unwrap_or(held);
+                    if !want_bare.is_empty() && want_bare != held_bare {
+                        bail!("refusing --from {explicit:?}: calling session holds position {held:?}");
+                    }
+                }
+            }
+        }
+    }
     let from_pos = resolve_position(args.from.as_deref())?;
+    let _ = args.urgent; // deprecated compatibility flag; ordinary sends use the same timing
     let machine_id = load_machine_id(&state_dir);
     let server_url = resolve_server_url(&org, &config_dir)?;
     let client = CoordHttpClient::new(server_url, config_dir.clone(), state_dir, machine_id);

@@ -306,6 +306,15 @@ enum ServicesCmd {
         views_dir: PathBuf,
         #[arg(long)]
         of_rs_bin: Option<PathBuf>,
+        /// Target directory for CLI wrapper shims (defaults to ~/.local/bin)
+        #[arg(long)]
+        bin_dir: Option<PathBuf>,
+        /// Target directory for generated service units / launchd plists
+        #[arg(long)]
+        unit_dir: Option<PathBuf>,
+        /// Service manager target (`linux` or `macos`; defaults to host OS)
+        #[arg(long)]
+        platform: Option<String>,
         #[arg(long)]
         include_coord: bool,
         #[arg(long)]
@@ -368,6 +377,8 @@ enum HotCliCmd {
         #[arg(long)]
         all: bool,
         #[arg(long)]
+        json: bool,
+        #[arg(long)]
         org: Option<String>,
     },
     /// Send a message to another position via the coordination server
@@ -380,6 +391,8 @@ enum HotCliCmd {
         reply_to: Option<String>,
         #[arg(long)]
         fyi: bool,
+        #[arg(long)]
+        urgent: bool,
         #[arg(long)]
         org: Option<String>,
         /// Allow queueing a message to a parked or closed position
@@ -1007,6 +1020,9 @@ async fn main() -> Result<()> {
                 terminal_bin,
                 views_dir,
                 of_rs_bin,
+                bin_dir,
+                unit_dir,
+                platform,
                 include_coord,
                 no_supervisor,
                 use_lua_asks: _,
@@ -1027,6 +1043,9 @@ async fn main() -> Result<()> {
                     views_dir: canon_views,
                     of_rs_bin: exe,
                     home_dir,
+                    bin_dir,
+                    unit_dir,
+                    platform,
                     include_coord,
                     include_supervisor: !no_supervisor,
                     apply,
@@ -1081,8 +1100,8 @@ async fn main() -> Result<()> {
                 })
                 .await?
             }
-            HotCliCmd::Asks { chat, all, org } => {
-                of_server::cli_ops::cmd_asks(of_server::cli_ops::AsksArgs { chat, all, org })?
+            HotCliCmd::Asks { chat, all, json, org } => {
+                of_server::cli_ops::cmd_asks(of_server::cli_ops::AsksArgs { chat, all, json, org })?
             }
             HotCliCmd::Send {
                 target,
@@ -1090,6 +1109,7 @@ async fn main() -> Result<()> {
                 from,
                 reply_to,
                 fyi,
+                urgent,
                 org,
                 allow_inactive,
             } => {
@@ -1099,6 +1119,7 @@ async fn main() -> Result<()> {
                     from,
                     reply_to,
                     fyi,
+                    urgent,
                     org,
                     allow_inactive,
                 })
