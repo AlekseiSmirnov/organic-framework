@@ -14,7 +14,9 @@ Guard rules live declaratively in `<org>/security/rules.lua` and are enforced fa
   - `"~/.codex/auth.json"`, `"~/.codex/.credentials.json"`, `"~/.codex/secrets/**"`
   - `"~/.local/state/of/doors/mcp/**"`
 - **Dangerous command patterns**: add `{ id = "<RULE-ID>", cmd = "<bin>", pattern = "<lua-pattern>", reason = "..." }` to `command_rules`.
-- **Position-scoped CLI allowlists**: add `{ id = "<ORG>-CLI-<TOOL>", cmd = "<bin>", allowed_positions = { ... }, reason = "..." }`.
+- **Position-scoped CLI allowlists**:
+  - **Preferred for Door-backed CLIs (single source of truth)**: add `{ id = "<ORG>-CLI-<TOOL>", cmd = "<bin>", allow_from_door = "<door_name>", reason = "..." }` (or `allow_from_doors = { "<door1>", "<door2>" }`). `of-guard` reads `doors.<door_name>.profiles.*.positions` directly from locked `config/access.lua` (and merges any explicit `allowed_positions`), eliminating Door-vs-Guard allowlist drift.
+  - **Static CLI allowlists (non-door tools)**: add `{ id = "<ORG>-CLI-<TOOL>", cmd = "<bin>", allowed_positions = { ... }, reason = "..." }`.
 
 ## 2. Rules for Writing Safe Guards
 

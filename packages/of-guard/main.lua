@@ -4,6 +4,7 @@ roles { "owner", "security_keeper" }
 setting "enforcement" { type = "enum", values = { "boundary", "legacy_strict" }, default = "boundary" }
 
 config "security/rules.lua" { required = false }
+config "config/access.lua" { required = false }
 
 generator "rules" {
   files = { "security/rules.lua" },

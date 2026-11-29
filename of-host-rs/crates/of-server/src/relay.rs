@@ -80,6 +80,7 @@ pub struct LiveAgent {
     pub pane_id: String,
     pub session_id: String,
     pub status: String,
+    pub label: String,
 }
 
 #[derive(Debug, Clone)]
@@ -237,7 +238,9 @@ pub fn format_relay_frame(m: &Value) -> String {
     )
 }
 
-/// Bind registry positions to live terminal panes by canonical session ID.
+/// Bind registry positions to live terminal panes by canonical session ID,
+/// falling back to unclaimed live agent panes whose pane label matches the
+/// position name or an alias when a fresh pane has no bound harness session yet.
 pub fn bind_holders(
     positions: &[PositionSpec],
     agents: &[LiveAgent],
@@ -250,6 +253,9 @@ pub fn bind_holders(
         }
     }
     let mut out = HashMap::new();
+    let mut claimed_panes: std::collections::HashSet<&str> = std::collections::HashSet::new();
+
+    // Pass 1: humans on this machine + exact canonical session ID matches.
     for p in positions {
         let key = format!("{}:{}", p.org, p.name);
         if p.runtime == "human" && p.machine == machine_id {
@@ -269,6 +275,7 @@ pub fn bind_holders(
         }
         if !p.session_id.is_empty() {
             if let Some(a) = by_session.get(p.session_id.as_str()) {
+                claimed_panes.insert(a.pane_id.as_str());
                 out.insert(
                     key,
                     LocalHolder {
@@ -282,6 +289,49 @@ pub fn bind_holders(
                     },
                 );
             }
+        }
+    }
+
+    // Pass 2: label fallback for unbound agent positions on this machine
+    // (e.g. fresh or restarted panes before the harness reports a session ID).
+    for p in positions {
+        if p.runtime == "human" {
+            continue;
+        }
+        if !p.machine.is_empty() && p.machine != machine_id {
+            continue;
+        }
+        let key = format!("{}:{}", p.org, p.name);
+        if out.contains_key(&key) {
+            continue;
+        }
+        let matched = agents
+            .iter()
+            .filter(|a| !claimed_panes.contains(a.pane_id.as_str()))
+            .filter(|a| {
+                let lbl = a.label.trim();
+                !lbl.is_empty() && (lbl == p.name || p.aliases.iter().any(|al| al == lbl))
+            })
+            .max_by_key(|a| if a.session_id.is_empty() { 0u8 } else { 1u8 });
+        if let Some(a) = matched {
+            claimed_panes.insert(a.pane_id.as_str());
+            let sid = if !a.session_id.is_empty() {
+                a.session_id.clone()
+            } else {
+                format!("pane:{}", a.pane_id)
+            };
+            out.insert(
+                key,
+                LocalHolder {
+                    org: p.org.clone(),
+                    position: p.name.clone(),
+                    kind: "agent".into(),
+                    pane: Some(a.pane_id.clone()),
+                    session_id: Some(sid),
+                    state: a.status.clone(),
+                    aliases: p.aliases.clone(),
+                },
+            );
         }
     }
     out
@@ -373,21 +423,57 @@ async fn query_live_agents(terminal_bin: &str) -> Vec<LiveAgent> {
     if terminal_bin.is_empty() {
         return Vec::new();
     }
-    let Ok(out) = TokioCommand::new(terminal_bin)
-        .args(["agent", "list"])
-        .env("OF_AUTOMATION", "1")
-        .env("SSH_AUTH_SOCK", "")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .await
-    else {
-        return Vec::new();
-    };
-    if !out.status.success() {
-        return Vec::new();
+    // Prefer `pane list` because it includes pane `label` alongside agent state and session,
+    // enabling unbound-session fallback; fall back to `agent list` for adapters without `pane list`.
+    if let Some(panes) = run_terminal_list(terminal_bin, &["pane", "list"]).await {
+        let arr = panes
+            .pointer("/result/panes")
+            .or_else(|| panes.get("panes"))
+            .and_then(|v| v.as_array())
+            .or_else(|| panes.as_array());
+        if let Some(arr) = arr {
+            let live: Vec<LiveAgent> = arr
+                .iter()
+                .filter_map(|item| {
+                    let has_agent = item
+                        .get("agent")
+                        .and_then(|v| v.as_str())
+                        .map(|s| !s.trim().is_empty())
+                        .unwrap_or(false);
+                    let session_id = item
+                        .pointer("/agent_session/value")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    if !has_agent && session_id.is_empty() {
+                        return None;
+                    }
+                    let pane_id = item.get("pane_id").and_then(|v| v.as_str())?.to_string();
+                    let status = item
+                        .get("agent_status")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("unknown")
+                        .to_string();
+                    let label = item
+                        .get("label")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    Some(LiveAgent {
+                        pane_id,
+                        session_id,
+                        status,
+                        label,
+                    })
+                })
+                .collect();
+            if !live.is_empty() {
+                return live;
+            }
+        }
     }
-    let Ok(val) = serde_json::from_slice::<Value>(&out.stdout) else {
+    let Some(val) = run_terminal_list(terminal_bin, &["agent", "list"]).await else {
         return Vec::new();
     };
     let arr = val
@@ -411,13 +497,36 @@ async fn query_live_agents(terminal_bin: &str) -> Vec<LiveAgent> {
                 .and_then(|v| v.as_str())
                 .unwrap_or("unknown")
                 .to_string();
+            let label = item
+                .get("label")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
             Some(LiveAgent {
                 pane_id,
                 session_id,
                 status,
+                label,
             })
         })
         .collect()
+}
+
+async fn run_terminal_list(terminal_bin: &str, args: &[&str]) -> Option<Value> {
+    let out = TokioCommand::new(terminal_bin)
+        .args(args)
+        .env("OF_AUTOMATION", "1")
+        .env("SSH_AUTH_SOCK", "")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .await
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    serde_json::from_slice::<Value>(&out.stdout).ok()
 }
 
 struct ParsedUrl {
@@ -1772,11 +1881,88 @@ mod tests {
             pane_id: "w1:p2".into(),
             session_id: "sess-1".into(),
             status: "idle".into(),
+            label: "ops_keeper".into(),
         }];
         let bound = bind_holders(&positions, &agents, "mach-1");
         assert_eq!(bound.len(), 2);
         assert_eq!(bound["acme:ops_keeper"].pane.as_deref(), Some("w1:p2"));
         assert_eq!(bound["acme:founder_desk"].kind, "human");
+    }
+
+    #[test]
+    fn binds_unbound_agent_pane_by_label_fallback_without_stealing_session_match() {
+        let positions = vec![
+            PositionSpec {
+                org: "acme".into(),
+                name: "exact_keeper".into(),
+                session_id: "sess-exact".into(),
+                runtime: "agent".into(),
+                machine: "mach-1".into(),
+                aliases: vec![],
+            },
+            PositionSpec {
+                org: "acme".into(),
+                name: "fresh_keeper".into(),
+                session_id: String::new(),
+                runtime: "agent".into(),
+                machine: "mach-1".into(),
+                aliases: vec![],
+            },
+            PositionSpec {
+                org: "acme".into(),
+                name: "restarted_keeper".into(),
+                session_id: "sess-stale".into(),
+                runtime: "agent".into(),
+                machine: String::new(),
+                aliases: vec!["legacy_restarted".into()],
+            },
+            PositionSpec {
+                org: "acme".into(),
+                name: "remote_keeper".into(),
+                session_id: String::new(),
+                runtime: "agent".into(),
+                machine: "other-mach".into(),
+                aliases: vec![],
+            },
+        ];
+        let agents = vec![
+            // Claimed by exact_keeper via session_id even though its label matches fresh_keeper
+            LiveAgent {
+                pane_id: "w1:p1".into(),
+                session_id: "sess-exact".into(),
+                status: "done".into(),
+                label: "fresh_keeper".into(),
+            },
+            // Unbound fresh pane matching fresh_keeper by label
+            LiveAgent {
+                pane_id: "w1:p2".into(),
+                session_id: String::new(),
+                status: "done".into(),
+                label: "fresh_keeper".into(),
+            },
+            // Unbound restarted pane matching restarted_keeper by alias
+            LiveAgent {
+                pane_id: "w1:p3".into(),
+                session_id: String::new(),
+                status: "idle".into(),
+                label: "legacy_restarted".into(),
+            },
+            // Pane whose label matches a position pinned to another machine
+            LiveAgent {
+                pane_id: "w1:p4".into(),
+                session_id: String::new(),
+                status: "done".into(),
+                label: "remote_keeper".into(),
+            },
+        ];
+        let bound = bind_holders(&positions, &agents, "mach-1");
+        assert_eq!(bound["acme:exact_keeper"].pane.as_deref(), Some("w1:p1"));
+        assert_eq!(bound["acme:exact_keeper"].session_id.as_deref(), Some("sess-exact"));
+        assert_eq!(bound["acme:fresh_keeper"].pane.as_deref(), Some("w1:p2"));
+        assert_eq!(bound["acme:fresh_keeper"].session_id.as_deref(), Some("pane:w1:p2"));
+        assert_eq!(bound["acme:restarted_keeper"].pane.as_deref(), Some("w1:p3"));
+        assert_eq!(bound["acme:restarted_keeper"].session_id.as_deref(), Some("pane:w1:p3"));
+        assert!(!bound.contains_key("acme:remote_keeper"));
     }
 
     #[test]

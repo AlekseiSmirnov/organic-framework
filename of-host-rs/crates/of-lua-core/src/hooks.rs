@@ -46,9 +46,17 @@ return {
         end
         local pcfg = (pkg_configs or {})[sub.package] or {}
         local cfg = pcfg.primary_config or pcfg.settings or {}
+        local pkg_cfgs = pcfg.configs or {}
+        local pkg_settings = pcfg.settings or {}
         handlers[#handlers + 1] = {
           name = sub.package,
-          fn = function(ev, c) return fn(ev, cfg, grants, c) end,
+          fn = function(ev, c)
+            local hc = {}
+            for k, v in pairs(c or {}) do hc[k] = v end
+            hc.configs = pkg_cfgs
+            hc.settings = pkg_settings
+            return fn(ev, cfg, grants, hc)
+          end,
         }
       end
     end

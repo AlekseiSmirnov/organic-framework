@@ -253,6 +253,7 @@ struct MethodMeta {
     subscriptions: Vec<Value>,
     commands: Map<String, Value>,
     configs: BTreeMap<String, bool>,
+    config_order: Vec<String>,
     setting_names: HashSet<String>,
     setting_specs: BTreeMap<String, (String, Vec<String>)>,
     setting_defaults: Map<String, Value>,
@@ -331,6 +332,7 @@ fn extract_method_meta(folder: &Path, main_file: &str) -> Result<MethodMeta> {
         subscriptions: Vec::new(),
         commands: Map::new(),
         configs: BTreeMap::new(),
+        config_order: Vec::new(),
         setting_names: HashSet::new(),
         setting_specs: BTreeMap::new(),
         setting_defaults: Map::new(),
@@ -387,6 +389,9 @@ fn extract_method_meta(folder: &Path, main_file: &str) -> Result<MethodMeta> {
                     // Reject absolute or traversal config paths at install time
                     let _ = safe_join_rel(Path::new("."), rel)?;
                     let req = d["body"].get("required").and_then(|v| v.as_bool()).unwrap_or(false);
+                    if !meta.configs.contains_key(rel) {
+                        meta.config_order.push(rel.to_string());
+                    }
                     meta.configs.insert(rel.to_string(), req);
                 }
             }
@@ -1651,8 +1656,10 @@ pub fn install_or_validate_with_cache(
             entry.insert("settings".into(), Value::Object(sobj));
         }
 
-        // Declared & present configs
-        if !meta.configs.is_empty() {
+        // Declared & present configs (preserve declaration order so first config is primary)
+        if !meta.config_order.is_empty() {
+            entry.insert("declared_configs".into(), json!(meta.config_order));
+        } else if !meta.configs.is_empty() {
             let decl: Vec<String> = meta.configs.keys().cloned().collect();
             entry.insert("declared_configs".into(), json!(decl));
         }

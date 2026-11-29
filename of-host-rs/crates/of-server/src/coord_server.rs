@@ -1866,9 +1866,6 @@ async fn handle_poll_messages(
 }
 
 fn check_holder_session(conn: &Connection, machine_id: &str, org: &str, pos: &str, session: &str) -> std::result::Result<(), (StatusCode, Json<Value>)> {
-    if session.is_empty() {
-        return Err(problem(StatusCode::BAD_REQUEST, "bad_request", "session is required"));
-    }
     let now = now_epoch();
     let row: Option<(String, String)> = conn
         .query_row(
@@ -1885,18 +1882,18 @@ fn check_holder_session(conn: &Connection, machine_id: &str, org: &str, pos: &st
             "sender not holder: this machine does not present the position",
         ));
     };
-    if pres_sid != session {
-        return Err(problem(
-            StatusCode::FORBIDDEN,
-            "not_holder",
-            "not holder: this machine presents the position with another session",
-        ));
-    }
     if kind == "human" {
         return Err(problem(
             StatusCode::FORBIDDEN,
             "not_holder",
             "a person's position keeps its local inbox (of inbox)",
+        ));
+    }
+    if !session.is_empty() && pres_sid != session && !pres_sid.starts_with("pane:") {
+        return Err(problem(
+            StatusCode::FORBIDDEN,
+            "not_holder",
+            "not holder: this machine presents the position with another session",
         ));
     }
     Ok(())
@@ -3252,5 +3249,46 @@ mod tests {
         assert_eq!(bbody2["rejected"].as_array().unwrap().len(), 0);
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn check_holder_session_allows_empty_or_pane_bound_local_holder_and_blocks_others() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(DDL).unwrap();
+        let now = now_epoch();
+        conn.execute(
+            "INSERT INTO presence (machine_id, org, position, pane, session_id, state, kind, updated)
+             VALUES (?1, 'acme', 'ops_keeper', 'w1:p2', 'sess-live', 'done', 'agent', ?2)",
+            params!["m1", now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO presence (machine_id, org, position, pane, session_id, state, kind, updated)
+             VALUES (?1, 'acme', 'fresh_keeper', 'w1:p3', 'pane:w1:p3', 'done', 'agent', ?2)",
+            params!["m1", now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO presence (machine_id, org, position, pane, session_id, state, kind, updated)
+             VALUES (?1, 'acme', 'founder', '', '', 'human', 'human', ?2)",
+            params!["m1", now],
+        )
+        .unwrap();
+
+        // Exact match and empty-session local holder succeed
+        assert!(check_holder_session(&conn, "m1", "acme", "ops_keeper", "sess-live").is_ok());
+        assert!(check_holder_session(&conn, "m1", "acme", "ops_keeper", "").is_ok());
+        // Pane-bound presence succeeds for both empty and stale registry session on the holder machine
+        assert!(check_holder_session(&conn, "m1", "acme", "fresh_keeper", "").is_ok());
+        assert!(check_holder_session(&conn, "m1", "acme", "fresh_keeper", "sess-stale").is_ok());
+        // Mismatched session against a canonical live session is still denied
+        let err_mismatch = check_holder_session(&conn, "m1", "acme", "ops_keeper", "sess-other").unwrap_err();
+        assert_eq!(err_mismatch.0, StatusCode::FORBIDDEN);
+        // Different machine is denied even with empty session
+        let err_machine = check_holder_session(&conn, "m2", "acme", "fresh_keeper", "").unwrap_err();
+        assert_eq!(err_machine.0, StatusCode::FORBIDDEN);
+        // Human inbox stays denied
+        let err_human = check_holder_session(&conn, "m1", "acme", "founder", "").unwrap_err();
+        assert_eq!(err_human.0, StatusCode::FORBIDDEN);
     }
 }

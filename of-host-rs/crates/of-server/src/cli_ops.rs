@@ -207,6 +207,12 @@ fn resolve_server_url(org: &OrgConfig, config_dir: &Path) -> Result<String> {
 }
 
 fn session_for_position(org: &OrgConfig, pos: &str) -> String {
+    if let Ok(sid) = std::env::var("OF_SESSION_ID") {
+        let trimmed = sid.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
     let Some(ref p) = org.path else {
         return String::new();
     };

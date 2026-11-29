@@ -44,8 +44,14 @@ local function check_file_target(tool, target, cwd, home, rules)
 end
 
 function M.evaluate(event, rules, grants, ctx)
-  rules = type(rules) == "table" and rules or {}
   ctx = type(ctx) == "table" and ctx or {}
+  local cfgs = type(ctx.configs) == "table" and ctx.configs or {}
+  if type(cfgs["security/rules.lua"]) == "table" then
+    rules = cfgs["security/rules.lua"]
+  else
+    rules = type(rules) == "table" and rules or {}
+  end
+  local access = type(cfgs["config/access.lua"]) == "table" and cfgs["config/access.lua"] or nil
   local home = ctx.home or ""
   local cwd = (event.cwd and event.cwd ~= "") and event.cwd or (ctx.cwd or "")
   local tool = event.tool or ""
@@ -75,6 +81,7 @@ function M.evaluate(event, rules, grants, ctx)
     local pos = (event.position and event.position ~= "") and event.position or (ctx.position or "")
     local res = commands.check(inp.command or "", rules, grants, {
       home = home, cwd = cwd, position = pos, now_iso = ctx.now_iso or "",
+      configs = cfgs, access = access,
     })
     if res then return res end
   end

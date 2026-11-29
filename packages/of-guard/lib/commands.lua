@@ -245,7 +245,67 @@ local function matches_val(val, spec)
   return false
 end
 
-local function match_rule(rule, base, env, rest, seg, cwd, home, position)
+local function collect_positions(target, spec)
+  if type(spec) == "string" and spec ~= "" then
+    target[spec] = true
+  elseif type(spec) == "table" then
+    for _, x in ipairs(spec) do
+      if type(x) == "string" and x ~= "" then
+        target[x] = true
+      end
+    end
+  end
+end
+
+local function resolve_allowed_positions(rule, access_cfg)
+  local has_spec = rule.allowed_positions ~= nil
+    or rule.allow_from_door ~= nil
+    or rule.allow_from_doors ~= nil
+  if not has_spec then return nil end
+
+  local allowed = {}
+  collect_positions(allowed, rule.allowed_positions)
+
+  local door_names = {}
+  if type(rule.allow_from_door) == "string" and rule.allow_from_door ~= "" then
+    door_names[#door_names + 1] = rule.allow_from_door
+  elseif type(rule.allow_from_door) == "table" then
+    for _, dn in ipairs(rule.allow_from_door) do
+      if type(dn) == "string" and dn ~= "" then door_names[#door_names + 1] = dn end
+    end
+  end
+  if type(rule.allow_from_doors) == "string" and rule.allow_from_doors ~= "" then
+    door_names[#door_names + 1] = rule.allow_from_doors
+  elseif type(rule.allow_from_doors) == "table" then
+    for _, dn in ipairs(rule.allow_from_doors) do
+      if type(dn) == "string" and dn ~= "" then door_names[#door_names + 1] = dn end
+    end
+  end
+
+  local doors = type(access_cfg) == "table" and type(access_cfg.doors) == "table" and access_cfg.doors or nil
+  if doors then
+    for _, dn in ipairs(door_names) do
+      local d = doors[dn]
+      if type(d) == "table" then
+        if d.default == true then
+          allowed["*"] = true
+        end
+        collect_positions(allowed, d.positions)
+        collect_positions(allowed, d.identities)
+        if type(d.profiles) == "table" then
+          for _, prof in pairs(d.profiles) do
+            if type(prof) == "table" then
+              collect_positions(allowed, prof.positions)
+            end
+          end
+        end
+      end
+    end
+  end
+  return allowed
+end
+
+local function match_rule(rule, base, env, rest, seg, cwd, home, position, access_cfg)
   if rule.cmd and not matches_val(base, rule.cmd) then return nil end
   if rule.unless_env and env[rule.unless_env] and env[rule.unless_env] ~= "" then return nil end
   if rule.exempt_positions and position ~= "" and matches_val(position, rule.exempt_positions) then
@@ -274,8 +334,9 @@ local function match_rule(rule, base, env, rest, seg, cwd, home, position)
     end
     if all_ok then return nil end
   end
-  if rule.allowed_positions then
-    if position ~= "" and matches_val(position, rule.allowed_positions) then
+  local allowed_pos = resolve_allowed_positions(rule, access_cfg)
+  if allowed_pos then
+    if position ~= "" and (allowed_pos[position] or allowed_pos["*"]) then
       return nil
     end
     local who = (position ~= "" and position) or "unknown"
@@ -442,6 +503,7 @@ local function check_inner(cmd, rules, grants, ctx, depth)
   local cwd = (ctx and ctx.cwd) or ""
   local position = (ctx and ctx.position) or ""
   local now_iso = (ctx and ctx.now_iso) or ""
+  local access_cfg = (ctx and ctx.access) or (ctx and type(ctx.configs) == "table" and ctx.configs["config/access.lua"]) or nil
   local cmd_rules = {}
   for _, r in ipairs((rules and rules.command_rules) or {}) do cmd_rules[#cmd_rules + 1] = r end
   for _, r in ipairs((rules and rules.deny_commands) or {}) do cmd_rules[#cmd_rules + 1] = r end
@@ -504,7 +566,7 @@ local function check_inner(cmd, rules, grants, ctx, depth)
       end
 
       for _, rule in ipairs(cmd_rules) do
-        local reason = match_rule(rule, base, env, rest, seg, cwd, home, position)
+        local reason = match_rule(rule, base, env, rest, seg, cwd, home, position, access_cfg)
         if reason then
           return { decision = "deny", rule = rule.id or "command_rule", reason = reason }
         end

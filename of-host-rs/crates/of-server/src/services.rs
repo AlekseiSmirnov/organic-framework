@@ -208,6 +208,14 @@ Type=oneshot\n{env_block}StandardOutput=append:{sd}/server-backup.log\nStandardE
 case \"$1\" in\n\
   status|asks|who|send|inbox|ask)\n\
     exec \"{of_rs}\" cli \"$@\" ;;\n\
+  hook)\n\
+    shift\n\
+    case \"$1\" in\n\
+      run|sandbox|daemon|verify-grants|-h|--help|help|\"\")\n\
+        exec \"{of_rs}\" hook \"$@\" ;;\n\
+      *)\n\
+        exec \"{of_rs}\" hook-fast \"$@\" ;;\n\
+    esac ;;\n\
   *)\n\
     exec \"{of_rs}\" \"$@\" ;;\n\
 esac\n"
@@ -327,6 +335,8 @@ mod tests {
         let of_shim = fs::read_to_string(dir.join(".local/bin/of")).unwrap();
         assert!(of_shim.contains("status|asks|who|send|inbox|ask"));
         assert!(of_shim.contains("cli \"$@\""));
+        assert!(of_shim.contains("run|sandbox|daemon|verify-grants|-h|--help|help|\"\""));
+        assert!(of_shim.contains("hook-fast \"$@\""));
         assert!(!of_shim.contains("OF_USE_PYTHON"));
         assert!(!of_shim.contains("python3"));
 

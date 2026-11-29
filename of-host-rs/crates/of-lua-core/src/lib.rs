@@ -217,16 +217,22 @@ pub fn verify_entry_settings_and_configs(
     let mut out = Map::new();
     let mut primary = None;
     let locked_cfgs = entry.get("configs").and_then(|v| v.as_object());
-    let mut all_rels: Vec<String> = locked_cfgs
-        .map(|m| m.keys().cloned().collect())
-        .unwrap_or_default();
+    let mut decl_order: Vec<String> = Vec::new();
     if let Some(decl) = entry.get("declared_configs").and_then(|v| v.as_array()) {
         for v in decl {
             if let Some(s) = v.as_str() {
-                if !all_rels.iter().any(|x| x == s) {
-                    all_rels.push(s.to_string());
+                if !decl_order.iter().any(|x| x == s) {
+                    decl_order.push(s.to_string());
                 }
             }
+        }
+    }
+    let mut all_rels: Vec<String> = locked_cfgs
+        .map(|m| m.keys().cloned().collect())
+        .unwrap_or_default();
+    for s in &decl_order {
+        if !all_rels.iter().any(|x| x == s) {
+            all_rels.push(s.clone());
         }
     }
     all_rels.sort();
@@ -246,11 +252,17 @@ pub fn verify_entry_settings_and_configs(
                 .get("values")
                 .cloned()
                 .unwrap_or_else(|| JsonValue::Object(Default::default()));
-            if primary.is_none() {
-                primary = Some(vals.clone());
-            }
             out.insert(rel, vals);
         }
+    }
+    for rel in &decl_order {
+        if let Some(vals) = out.get(rel) {
+            primary = Some(vals.clone());
+            break;
+        }
+    }
+    if primary.is_none() {
+        primary = out.values().next().cloned();
     }
     Ok((out, primary))
 }
@@ -737,5 +749,28 @@ mod tests {
         assert_eq!(out["kept"], "ok");
         assert_eq!(out["asks"], JsonValue::Array(vec![]));
         assert_eq!(out["protected_paths"], JsonValue::Array(vec![]));
+    }
+
+    #[test]
+    fn declared_config_order_preserves_primary_and_exposes_secondary_configs() {
+        let dir = std::env::temp_dir().join(format!("of-multi-cfg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("cfg")).unwrap();
+        std::fs::write(dir.join("cfg/z_primary.lua"), "return { role = \"primary\" }\n").unwrap();
+        std::fs::write(dir.join("cfg/a_secondary.lua"), "return { role = \"secondary\" }\n").unwrap();
+        let zd = file_digest(&dir.join("cfg/z_primary.lua")).unwrap();
+        let ad = file_digest(&dir.join("cfg/a_secondary.lua")).unwrap();
+        let entry = serde_json::json!({
+            "declared_configs": ["cfg/z_primary.lua", "cfg/a_secondary.lua"],
+            "configs": {
+                "cfg/a_secondary.lua": { "digest": ad, "values": { "role": "secondary" } },
+                "cfg/z_primary.lua": { "digest": zd, "values": { "role": "primary" } }
+            }
+        });
+        let (cfgs, primary) = verify_entry_settings_and_configs(&dir, "pkg_demo", &entry).unwrap();
+        assert_eq!(primary.unwrap()["role"], "primary");
+        assert_eq!(cfgs["cfg/a_secondary.lua"]["role"], "secondary");
+        assert_eq!(cfgs["cfg/z_primary.lua"]["role"], "primary");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
