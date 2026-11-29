@@ -4,6 +4,16 @@
 local M = {}
 
 local COMPILE_CACHE = {}
+local INDEX_CACHE = setmetatable({}, { __mode = "k" })
+
+-- APFS / case-insensitive Unicode fold (ASCII lower + common APFS folds like U+017F long-s and U+212A Kelvin).
+function M.casefold(s)
+  if type(s) ~= "string" then return "" end
+  local low = s:lower()
+  if low:find("\197\191", 1, true) then low = low:gsub("\197\191", "s") end
+  if low:find("\226\132\170", 1, true) then low = low:gsub("\226\132\170", "k") end
+  return low
+end
 
 function M.expand_home(p, home)
   if type(p) ~= "string" then return "" end
@@ -141,11 +151,112 @@ function M.match_glob(path, glob, home)
   return false
 end
 
-function M.match_any(path, globs, home)
-  for _, g in ipairs(globs or {}) do
-    if M.match_glob(path, g, home) then return g end
+local function build_index(globs, home, ci)
+  local by_globs = INDEX_CACHE[globs]
+  if not by_globs then
+    by_globs = {}
+    INDEX_CACHE[globs] = by_globs
+  end
+  local key = (home or "") .. "\0" .. (ci and "1" or "0")
+  local idx = by_globs[key]
+  if idx then return idx end
+
+  local fold = ci and M.casefold or function(x) return x end
+  local has_wild = function(s) return s:find("*", 1, true) ~= nil or s:find("?", 1, true) ~= nil end
+
+  idx = {
+    exact = {},
+    basename_exact = {},
+    prefixes = {},
+    pattern_by_base = {},
+    general = {},
+  }
+
+  for _, g in ipairs(globs) do
+    if type(g) == "string" and g ~= "" then
+      local g_norm = ci and M.casefold(g) or g
+      local spec = compile_glob(g_norm, ci and M.casefold(home or "") or home)
+      local k = spec.kind
+      if k == "exact" then
+        if not idx.exact[spec.val] then idx.exact[spec.val] = g end
+      elseif k == "basename_exact" then
+        if not idx.basename_exact[spec.val] then idx.basename_exact[spec.val] = g end
+      elseif k == "prefix" then
+        idx.prefixes[#idx.prefixes + 1] = { val = spec.val, slash = spec.slash, slen = spec.slen, orig = g }
+      elseif k == "pattern" then
+        local expanded = M.expand_home(g_norm, ci and M.casefold(home or "") or home)
+        local last_base = expanded:match("([^/]+)$")
+        if last_base and last_base ~= "" and not has_wild(last_base) then
+          local b = idx.pattern_by_base[last_base]
+          if not b then
+            b = {}
+            idx.pattern_by_base[last_base] = b
+          end
+          b[#b + 1] = { pat = spec.pat, orig = g }
+        else
+          idx.general[#idx.general + 1] = { spec = spec, orig = g }
+        end
+      else
+        idx.general[#idx.general + 1] = { spec = spec, orig = g }
+      end
+    end
+  end
+
+  idx.fold = fold
+  by_globs[key] = idx
+  return idx
+end
+
+function M.match_any(path, globs, home, case_insensitive)
+  if type(path) ~= "string" or path == "" or type(globs) ~= "table" or #globs == 0 then
+    return nil
+  end
+  local idx = build_index(globs, home, case_insensitive == true)
+  local p = idx.fold(path)
+
+  local hit = idx.exact[p]
+  if hit then return hit end
+
+  local base = p:match("([^/]+)$") or p
+  hit = idx.basename_exact[base]
+  if hit then return hit end
+
+  local bucket = idx.pattern_by_base[base]
+  if bucket then
+    for i = 1, #bucket do
+      if p:match(bucket[i].pat) ~= nil then return bucket[i].orig end
+    end
+  end
+
+  local prefixes = idx.prefixes
+  for i = 1, #prefixes do
+    local pr = prefixes[i]
+    if p == pr.val or p:sub(1, pr.slen) == pr.slash then return pr.orig end
+  end
+
+  local general = idx.general
+  for i = 1, #general do
+    local item = general[i]
+    local spec = item.spec
+    local k = spec.kind
+    if k == "basename_pat" then
+      if base:match(spec.pat) ~= nil then return item.orig end
+    elseif k == "pattern" then
+      if p:match(spec.pat) ~= nil then return item.orig end
+    elseif k == "star_prefix" or k == "star_suffix" then
+      if p:match(spec.p1) ~= nil or p:match(spec.p2) ~= nil then return item.orig end
+    end
   end
   return nil
+end
+
+function M.match_denied(path, deny_globs, except_globs, home, case_insensitive)
+  if except_globs and #except_globs > 0 then
+    if M.match_any(path, except_globs, home, case_insensitive) then
+      return nil
+    end
+  end
+  return M.match_any(path, deny_globs, home, case_insensitive)
 end
 
 return M

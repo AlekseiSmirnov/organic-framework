@@ -27,14 +27,15 @@ end
 
 local function check_file_target(tool, target, cwd, home, rules)
   if type(target) ~= "string" or target == "" then return nil end
+  local ci = rules.case_insensitive == true
   local norm = paths.normalize_path(target, cwd, home)
-  local hit_r = paths.match_any(norm, rules.deny_read, home)
+  local hit_r = paths.match_denied(norm, rules.deny_read, rules.deny_read_except, home, ci)
   if hit_r then
     return { decision = "deny", rule = "G2",
              reason = tool .. " on protected path (" .. hit_r .. ") is denied by security/rules.lua" }
   end
   if WRITE_TOOLS[tool] then
-    local hit_w = paths.match_any(norm, rules.deny_write, home)
+    local hit_w = paths.match_any(norm, rules.deny_write, home, ci)
     if hit_w then
       return { decision = "deny", rule = "G21",
                reason = tool .. " on read-only protected code (" .. hit_w .. ") is denied by security/rules.lua" }

@@ -528,11 +528,14 @@ local function check_inner(cmd, rules, grants, ctx, depth)
       end
     end
 
+    local ci = rules and rules.case_insensitive == true
+    local deny_read_except = rules and rules.deny_read_except or nil
+
     -- Check shell write-redirection targets (`>`, `>>`, `>|`) against deny_write and deny_read
     for _, wt in ipairs(write_targets) do
       if type(wt) == "string" and wt ~= "" then
         local norm = paths.normalize_path(wt, cwd, home)
-        local whit = paths.match_any(norm, rules and rules.deny_write, home)
+        local whit = paths.match_any(norm, rules and rules.deny_write, home, ci)
         if whit then
           return {
             decision = "deny",
@@ -540,7 +543,7 @@ local function check_inner(cmd, rules, grants, ctx, depth)
             reason = "shell redirection writes to protected path (" .. whit .. ")",
           }
         end
-        local rhit = paths.match_any(norm, rules and rules.deny_read, home)
+        local rhit = paths.match_denied(norm, rules and rules.deny_read, deny_read_except, home, ci)
         if rhit then
           return {
             decision = "deny",
@@ -554,6 +557,7 @@ local function check_inner(cmd, rules, grants, ctx, depth)
     local head = rest[1]
     if head then
       local base = head:match("([^/]+)$") or head
+      if ci then base = base:lower() end
 
       -- Recursively inspect `bash -c "..."`, `bash -ec "..."`, `sh -lc "..."` payloads
       if SHELLS[base] then
@@ -571,6 +575,14 @@ local function check_inner(cmd, rules, grants, ctx, depth)
           return { decision = "deny", rule = rule.id or "command_rule", reason = reason }
         end
       end
+
+      -- File-mutating commands also check operands against deny_write (not just `>` redirects).
+      local WRITE_CMDS = {
+        cp = true, mv = true, rm = true, rmdir = true, ln = true, install = true,
+        tee = true, chmod = true, chown = true, chflags = true, touch = true,
+        truncate = true, dd = true, sed = true, perl = true, python = true, python3 = true,
+      }
+      local is_write_cmd = WRITE_CMDS[base] == true
 
       -- Check ALL tokens (including j=1 for `< ~/.ssh/id_ed25519` redirection segments!),
       -- key=value args, and attached short-flag paths (`-i~/.ssh/id_ed25519`)
@@ -591,10 +603,17 @@ local function check_inner(cmd, rules, grants, ctx, depth)
         if candidate and candidate ~= "" and not checked_candidates[candidate] then
           checked_candidates[candidate] = true
           local norm = paths.normalize_path(candidate, cwd, home)
-          local hit = paths.match_any(norm, rules and rules.deny_read, home)
+          local hit = paths.match_denied(norm, rules and rules.deny_read, deny_read_except, home, ci)
           if hit then
             return { decision = "deny", rule = "G5",
                      reason = "command references protected path (" .. hit .. ")" }
+          end
+          if is_write_cmd then
+            local whit = paths.match_any(norm, rules and rules.deny_write, home, ci)
+            if whit then
+              return { decision = "deny", rule = "G21",
+                       reason = "command `" .. base .. "` modifies protected path (" .. whit .. ")" }
+            end
           end
         end
       end
