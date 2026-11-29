@@ -383,13 +383,19 @@ def project(rows, state=None):
         if name == "of.ask_reassigned":  # reorg/park handover: transfer an open ask to an active successor position
             p_ = r["payload"] or {}
             ask = by_id.get(p_.get("ask_id"))
-            new_pos = (p_.get("to_position") or "").strip()
-            if ask and new_pos and ask["state"] in ("open", "escalated", "claimed"):
-                ask.setdefault("reassigned_from", ask.get("position"))
-                ask["position"] = new_pos
-                ask["reassigned_at"] = r["ts"]
-                if p_.get("reason"):
-                    ask["reassigned_reason"] = p_["reason"]
+            old_pos = ask.get("position") if ask else None
+            old_sid = ask.get("session_id") if ask else None
+            if apply_reassignment(ask, p_, ts=r.get("ts"), event_org=r.get("org")):
+                new_pos = ask["position"]
+                if old_pos != new_pos:
+                    if old_sid and open_by_session.get(old_sid) is ask:
+                        open_by_session.pop(old_sid, None)
+                    if old_pos in by_position and ask in by_position[old_pos]:
+                        by_position[old_pos].remove(ask)
+                    by_position.setdefault(new_pos, []).append(ask)
+                    if old_pos in declared and ask in declared[old_pos]:
+                        declared[old_pos].remove(ask)
+                        declared.setdefault(new_pos, []).append(ask)
             continue
         if name == "of.ask_amended":  # the asker corrects its open ask in place: a new version, never a closure
             amend(by_id.get((r["payload"] or {}).get("ask_id")), r)
@@ -576,6 +582,56 @@ def project(rows, state=None):
         open_by_session.pop(sid, None)
     suffix_refs(asks)
     return asks
+
+
+def apply_reassignment(ask, payload, ts=None, event_org=None):
+    """Apply one of.ask_reassigned event to `ask` when valid. Returns True if applied.
+
+    Enforces:
+    - ask is in an assignable state (open, escalated, claimed) and payload names a non-empty `to_position`;
+    - when both the event's org and ask's org are set, they must match (blocks cross-org transfers);
+    - when `from_position` is set in payload, it must match the ask's current `position` (blocks stale/out-of-order
+      transfers from overwriting a newer owner).
+    When transferred to a different position, `session_id` is cleared so callers never deliver to a retired
+    original asker's session."""
+    p = payload or {}
+    new_pos = (p.get("to_position") or "").strip()
+    if not ask or not new_pos or ask.get("state") not in ("open", "escalated", "claimed"):
+        return False
+    ev_org = p.get("org") or event_org
+    ask_org = ask.get("org")
+    if ev_org and ask_org and ev_org != ask_org:
+        return False
+    from_pos = (p.get("from_position") or "").strip()
+    if from_pos and from_pos != ask.get("position"):
+        return False
+    old_pos = ask.get("position")
+    ask.setdefault("reassigned_from", old_pos)
+    ask["position"] = new_pos
+    if ts is not None:
+        ask["reassigned_at"] = ts
+    if p.get("reason"):
+        ask["reassigned_reason"] = p["reason"]
+    if old_pos != new_pos:
+        ask["session_id"] = None
+    return True
+
+
+def effective_assignment(conn, ask_id, position, session_id=None, org=None, ts=None):
+    """(position, session_id) of ASK_ID after replaying every valid of.ask_reassigned event in order,
+    using the same apply_reassignment() validation as project()."""
+    cur = {"state": "open", "position": position, "session_id": session_id, "org": org}
+    if conn is None or not ask_id:
+        return cur["position"], cur["session_id"]
+    for rts, pl, ev_org in conn.execute(
+            "SELECT ts, payload, org FROM event WHERE name = 'of.ask_reassigned' AND ts >= ? "
+            "AND json_extract(payload, '$.ask_id') = ? ORDER BY ts, rowid", (ts or "", ask_id)):
+        try:
+            p = json.loads(pl or "{}")
+        except ValueError:
+            continue
+        apply_reassignment(cur, p, ts=rts, event_org=ev_org)
+    return cur["position"], cur["session_id"]
 
 
 def amend(ask, r):

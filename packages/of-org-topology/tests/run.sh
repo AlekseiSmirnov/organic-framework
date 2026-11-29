@@ -142,6 +142,45 @@ opt = call("lib.dsm", "optimize", [dsm_inp])
 assert opt["optimal_K_external"] == 1, f"expected 1 external_builder, got {opt}"
 assert opt["optimal"]["conflicts"] == 0, f"expected 0 conflicts at optimum, got {opt['optimal']}"
 assert opt["optimal_J"] < opt["frontier"][0]["J"], f"expected optimization to improve J: {opt['frontier']}"
+assert opt["optimal"]["max_ratio"] <= 1.0, f"default context_ceiling=1.0 must block over-ceiling merges: {opt['optimal']}"
+
+# 5. Regression test: hard context_ceiling filter blocks an otherwise highly attractive
+#    over-ceiling merge (massive coupling edge weight=500 would yield huge negative delta without filter).
+over_ceiling_inp = {
+    "atoms": [
+        {"id": "heavy_alpha", "hot_ws_tokens": 80000, "commits_60d": 200, "turns_7d": 12, "door": "git-ro", "domain": "core", "release": "core"},
+        {"id": "heavy_beta",  "hot_ws_tokens": 80000, "commits_60d": 200, "turns_7d": 12, "door": "git-ro", "domain": "core", "release": "core"},
+    ],
+    "edges": [
+        {"a": "heavy_alpha", "b": "heavy_beta", "weight": 500},
+    ],
+    "min_k": 1,
+}
+opt_ceil = call("lib.dsm", "optimize", [over_ceiling_inp, {"effective_context_tokens": 120000, "context_ceiling": 1.0}])
+assert opt_ceil["optimal_K_resident"] == 2, f"over-ceiling merge must NEVER be proposed: {opt_ceil}"
+assert len(opt_ceil["frontier"]) == 1, f"over-ceiling merge must not appear in frontier: {opt_ceil['frontier']}"
+assert opt_ceil["optimal"]["max_ratio"] <= 1.0, f"max_ratio exceeded ceiling: {opt_ceil['optimal']}"
+
+# Custom tighter context_ceiling (token count) also blocks merges cleanly while allowing under-ceiling pairs
+mixed_ceil_inp = {
+    "atoms": [
+        {"id": "svc_a", "hot_ws_tokens": 45000, "commits_60d": 120, "turns_7d": 10, "door": "git-ro", "domain": "app", "release": "app"},
+        {"id": "svc_b", "hot_ws_tokens": 45000, "commits_60d": 120, "turns_7d": 10, "door": "git-ro", "domain": "app", "release": "app"},
+        {"id": "svc_c", "hot_ws_tokens": 20000, "commits_60d": 120, "turns_7d": 10, "door": "git-ro", "domain": "app", "release": "app"},
+    ],
+    "edges": [
+        {"a": "svc_a", "b": "svc_b", "weight": 400},
+        {"a": "svc_a", "b": "svc_c", "weight": 30},
+    ],
+    "min_k": 1,
+    "context_ceiling": 70000,
+}
+opt_mixed = call("lib.dsm", "optimize", [mixed_ceil_inp])
+assert opt_mixed["optimal_K_resident"] == 2, f"expected svc_a+svc_c merged and svc_b kept separate: {opt_mixed}"
+for cl in opt_mixed["optimal"]["clusters"]:
+    assert cl["hot_ws_tokens"] <= 70000, f"cluster exceeded explicit context_ceiling 70000: {cl}"
+    assert not ("svc_a" in cl["atoms"] and "svc_b" in cl["atoms"]), f"over-ceiling pair svc_a+svc_b was merged: {cl}"
+
 print("ALL OF-ORG-TOPOLOGY TESTS PASSED:", json.dumps({
     "optimal_K_resident": opt["optimal_K_resident"],
     "optimal_K_external": opt["optimal_K_external"],

@@ -8,6 +8,7 @@
 
 setting "enforce"                  { type = "bool",  default = false }
 setting "effective_context_tokens" { type = "int",   default = 120000 }
+setting "context_ceiling"          { type = "float", default = 1.0 }
 setting "seat_cost"                { type = "float", default = 10.0 }
 setting "dormant_seat_cost"        { type = "float", default = 14.0 }
 setting "max_resident_admin"       { type = "int",   default = 2 }

@@ -74,17 +74,18 @@ function M.evaluate(signal, route_result, opts)
   local custody_or_money = (sig.custody_or_money == true) or (o.custody_or_money == true)
 
   if requested_tier == 0 then
+    local force_escalate = (rt.escalate_to_ask == true)
     return {
       authority          = "untrusted_signal",
       requested_tier     = 0,
       effective_tier     = 0,
       tier_name          = M.TIER_NAMES[0],
       wakeup             = false,
-      action_mode        = "fold_only",
+      action_mode        = force_escalate and "escalate_to_ask" or "fold_only",
       allow_remediation  = false,
-      downgraded         = false,
-      downgrade_reasons  = {},
-      escalate_to_ask    = false,
+      downgraded         = (rt.fallback_downgraded == true),
+      downgrade_reasons  = (rt.fallback_downgraded == true) and { "tier2_downgraded_on_fallback" } or {},
+      escalate_to_ask    = force_escalate,
       require_live_verify = false,
       attempts_in_window = attempts_in_window,
       max_auto_attempts  = max_auto_attempts,
@@ -92,17 +93,19 @@ function M.evaluate(signal, route_result, opts)
   end
 
   if requested_tier == 1 then
+    local escalated = custody_or_money or (rt.escalate_to_ask == true)
+    local downgraded = (rt.fallback_downgraded == true)
     return {
       authority          = "untrusted_signal",
-      requested_tier     = 1,
+      requested_tier     = downgraded and 2 or 1,
       effective_tier     = 1,
       tier_name          = M.TIER_NAMES[1],
       wakeup             = true,
-      action_mode        = custody_or_money and "verify_and_escalate_to_ask" or "verify_and_triage",
+      action_mode        = escalated and "verify_and_escalate_to_ask" or "verify_and_triage",
       allow_remediation  = false,
-      downgraded         = false,
-      downgrade_reasons  = {},
-      escalate_to_ask    = custody_or_money,
+      downgraded         = downgraded,
+      downgrade_reasons  = downgraded and { "tier2_downgraded_on_fallback" } or {},
+      escalate_to_ask    = escalated,
       require_live_verify = true,
       attempts_in_window = attempts_in_window,
       max_auto_attempts  = max_auto_attempts,

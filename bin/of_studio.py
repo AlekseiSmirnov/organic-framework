@@ -2422,7 +2422,7 @@ def _spend_note(sp):
     billing = sp.get("billing") or {}
     mode = billing.get("mode")
     if mode == "api":
-        body = (f'Spend this month ({e(sp["month"])}, to {when}): billed API spend and fresh tokens of each goal\'s '
+        body = (f'Spend this month ({e(sp["month"])}, to {when}): estimated API spend (from model price table) and fresh tokens of each goal\'s '
                 'branch, a reading with no budget (docs/registry.md, Goals, "Spend per goal").')
     elif mode == "subscription" and billing.get("all_subscriptions_priced"):
         body = (f'Spend this month ({e(sp["month"])}, to {when}): allocated share of flat-rate monthly subscriptions '
@@ -2431,7 +2431,7 @@ def _spend_note(sp):
         body = (f'Usage this month ({e(sp["month"])}, to {when}): fresh tokens and share of flat-rate subscriptions '
                 '($0 API spend); API list-price equivalent is shown as a workload weight, not cash spend.')
     elif mode == "mixed" and (billing.get("api_accounts") or billing.get("subscription_priced_accounts")):
-        body = (f'Spend this month ({e(sp["month"])}, to {when}): billed API spend plus flat-rate subscription usage '
+        body = (f'Spend this month ({e(sp["month"])}, to {when}): estimated API spend (from model price table) plus flat-rate subscription usage '
                 '(API list-price equivalent shown beside it).')
     elif mode == "mixed":
         body = (f'Usage this month ({e(sp["month"])}, to {when}): flat-rate subscriptions and accounts with unknown '

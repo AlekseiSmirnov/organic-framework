@@ -189,6 +189,10 @@ end
 -- Route a normalized signal using org-declared `cfg.rules` in priority order.
 -- Validates target `owner` against `cfg.active_positions`; falls back to `cfg.default_owner`
 -- with warning `retired_or_unknown_route_target` rather than routing to an inactive position.
+-- On fallback, never inherits Tier 2 auto-remediation, runbook, or allowed_actions onto the
+-- fallback owner (downgrades 2 -> 1 with `tier2_downgraded_on_fallback`), and if `default_owner`
+-- itself is inactive when `active_positions` is supplied, emits `fallback_owner_inactive` and
+-- forces `tier = 0` with `escalate_to_ask = true`.
 function M.route(signal, cfg)
   local sig = type(signal) == "table" and signal or {}
   local c   = type(cfg) == "table" and cfg or {}
@@ -208,8 +212,21 @@ function M.route(signal, cfg)
   local default_owner = tostring(c.default_owner or "conductor")
   local target_owner = matched and matched.owner or default_owner
   local owner = target_owner
+  local fell_back = false
+
+  local tier = matched and matched.tier
+  if tier == nil then
+    tier = tonumber(c.default_tier) or M.DEFAULTS.default_tier
+  end
+
+  local runbook = matched and matched.runbook or nil
+  local allowed_actions = (matched and type(matched.allowed_actions) == "table") and matched.allowed_actions or {}
+  local verify_probe = matched and matched.verify_probe or nil
+  local fallback_downgraded = false
+  local escalate_to_ask = false
 
   if not M.is_active_position(c.active_positions, target_owner) then
+    fell_back = true
     warnings[#warnings + 1] = {
       code     = "retired_or_unknown_route_target",
       target   = target_owner,
@@ -221,24 +238,57 @@ function M.route(signal, cfg)
       ),
     }
     owner = default_owner
-  end
 
-  local tier = matched and matched.tier
-  if tier == nil then
-    tier = tonumber(c.default_tier) or M.DEFAULTS.default_tier
+    -- Never inherit Tier 2 auto-remediation, runbook, or allowed_actions onto a fallback owner.
+    if tier == 2 then
+      tier = 1
+      fallback_downgraded = true
+      warnings[#warnings + 1] = {
+        code     = "tier2_downgraded_on_fallback",
+        target   = target_owner,
+        fallback = default_owner,
+        rule     = matched_name,
+        message  = string.format(
+          "downgraded rule '%s' from tier 2 to tier 1 on fallback to '%s' and cleared runbook/allowed_actions",
+          matched_name, default_owner
+        ),
+      }
+    end
+    runbook = nil
+    allowed_actions = {}
+    verify_probe = nil
+
+    -- Verify the fallback default_owner itself is active when active_positions is supplied.
+    if not M.is_active_position(c.active_positions, default_owner) then
+      tier = 0
+      escalate_to_ask = true
+      warnings[#warnings + 1] = {
+        code     = "fallback_owner_inactive",
+        target   = target_owner,
+        fallback = default_owner,
+        rule     = matched_name,
+        message  = string.format(
+          "fallback default_owner '%s' for rule '%s' is inactive or unknown; forcing tier 0 and escalate_to_ask",
+          default_owner, matched_name
+        ),
+      }
+    end
   end
 
   return {
-    owner             = owner,
-    tier              = tier,
-    runbook           = matched and matched.runbook or nil,
-    allowed_actions   = (matched and type(matched.allowed_actions) == "table") and matched.allowed_actions or {},
-    verify_probe      = matched and matched.verify_probe or nil,
-    max_auto_attempts = tonumber(matched and matched.max_auto_attempts) or tonumber(c.max_auto_attempts) or M.DEFAULTS.max_auto_attempts,
-    cooldown_s        = tonumber(matched and matched.cooldown_s) or tonumber(c.cooldown_s) or M.DEFAULTS.cooldown_s,
-    sla_unacked_s     = tonumber(matched and matched.sla_unacked_s) or tonumber(c.default_sla_unacked_s) or M.DEFAULTS.default_sla_unacked_s,
-    matched_rule      = matched_name,
-    warnings          = warnings,
+    owner               = owner,
+    tier                = tier,
+    runbook             = runbook,
+    allowed_actions     = allowed_actions,
+    verify_probe        = verify_probe,
+    max_auto_attempts   = tonumber(matched and matched.max_auto_attempts) or tonumber(c.max_auto_attempts) or M.DEFAULTS.max_auto_attempts,
+    cooldown_s          = tonumber(matched and matched.cooldown_s) or tonumber(c.cooldown_s) or M.DEFAULTS.cooldown_s,
+    sla_unacked_s       = tonumber(matched and matched.sla_unacked_s) or tonumber(c.default_sla_unacked_s) or M.DEFAULTS.default_sla_unacked_s,
+    matched_rule        = matched_name,
+    fell_back           = fell_back,
+    fallback_downgraded = fallback_downgraded,
+    escalate_to_ask     = escalate_to_ask,
+    warnings            = warnings,
   }
 end
 

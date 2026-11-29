@@ -1624,6 +1624,27 @@ pub async fn run_relay(opts: RelayOpts) -> Result<()> {
         cur_key.sort();
 
         let now = now_epoch();
+        let holders_snapshot: Vec<Value> = bound
+            .values()
+            .map(|h| {
+                json!({
+                    "org": h.org,
+                    "position": h.position,
+                    "session_id": h.session_id,
+                    "state": h.state,
+                    "pane": h.pane,
+                    "kind": h.kind,
+                })
+            })
+            .collect();
+        let hdoc = json!({
+            "at": now,
+            "holders": holders_snapshot,
+        });
+        let _ = atomic_write_0600(
+            &state_dir.join("relay-holders.json"),
+            serde_json::to_string(&hdoc).unwrap_or_default().as_bytes(),
+        );
         if cur_key != last_key || now - last_put >= PRESENCE_REFRESH_S {
             let mut by_srv: HashMap<String, Vec<Value>> = HashMap::new();
             for (org, _, srv) in &org_roots {

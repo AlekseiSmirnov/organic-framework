@@ -46,6 +46,8 @@ pub struct EnrollOpts {
     pub server_url: String,
     pub org: Option<String>,
     pub invite_code: Option<String>,
+    pub raw: bool,
+    pub terms: Option<String>,
     pub set_default: bool,
     pub tenant: String,
     pub config_dir: Option<PathBuf>,
@@ -705,6 +707,43 @@ fn write_ship_yaml_route(
     Ok(ship_path)
 }
 
+fn build_enroll_consent(orgs: &[String], include_raw: bool, terms: &str) -> Value {
+    let tiers = if include_raw {
+        json!(["typed", "raw"])
+    } else {
+        json!(["typed"])
+    };
+    let mut map = serde_json::Map::new();
+    for o in orgs {
+        map.insert(
+            o.clone(),
+            json!({
+                "tiers": tiers,
+                "terms": terms,
+            }),
+        );
+    }
+    Value::Object(map)
+}
+
+fn configured_org_names(config_dir: &Path) -> Vec<String> {
+    let path = config_dir.join("orgs.yaml");
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    let Ok(doc) = serde_yaml::from_str::<Value>(&raw) else {
+        return Vec::new();
+    };
+    doc.get("orgs")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| item.get("name").and_then(|n| n.as_str()).map(String::from))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 pub async fn run_enroll(opts: EnrollOpts) -> Result<Value> {
     let config_dir = opts.config_dir.unwrap_or_else(default_config_dir);
     let state_dir = opts.state_dir.unwrap_or_else(default_state_dir);
@@ -721,11 +760,37 @@ pub async fn run_enroll(opts: EnrollOpts) -> Result<Value> {
     let mut enrolled_via_invite = false;
     let mut enroll_detail = Value::Null;
     if let Some(ref code) = opts.invite_code {
+        let consent_orgs: Vec<String> = match opts.org.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(o) => vec![o.to_string()],
+            None => configured_org_names(&config_dir),
+        };
+        if consent_orgs.is_empty() {
+            return Ok(json!({
+                "ok": false,
+                "machine_id": machine_id,
+                "public_key": pubkey,
+                "server_url": url,
+                "error": "cannot build non-empty enrollment consent: pass `--org <org>` when redeeming an invite",
+            }));
+        }
+        let terms_ver = match opts.terms.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(t) => t.to_string(),
+            None => match client.raw_request("GET", "/v1/terms", None, None, 10).await {
+                Ok((200, body)) => body
+                    .get("current")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("v1")
+                    .to_string(),
+                _ => "v1".to_string(),
+            },
+        };
+        let consent = build_enroll_consent(&consent_orgs, opts.raw, &terms_ver);
         let payload = json!({
             "code": code,
             "machine_id": machine_id,
             "pubkey": pubkey,
-            "consent": {},
+            "consent": consent,
         });
         let (st, resp) = client
             .raw_request("POST", "/v1/enroll", None, Some(&payload), 15)
@@ -821,30 +886,74 @@ fn read_locked_config(lock: &Value, rel_path: &str) -> Option<Value> {
 }
 
 /// Resolve per-position MCP door URLs from locked `config/access.lua` (matching the profile
-/// compiler's `doors/mcp/<door>/<identity>.url`, custom `emit_urls_dir`, and `default.url`),
-/// plus a fallback scan of `doors/<door>/<position>.url` and `doors/mcp/<door>/<position>.url`.
+/// compiler's `emit_tokens_dir`, fallback `emit_urls_dir`, `mcp_name`, `default_profile`, and
+/// `mcp_http` entries), plus a fallback scan for undeclared doors under `doors/mcp` and `doors`.
 fn collect_position_door_urls(lock: &Value, state_dir: &Path, position: &str) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
+    let mut declared_doors: BTreeSet<String> = BTreeSet::new();
 
     // 1. Authoritative resolution from locked config/access.lua
     if let Some(access) = read_locked_config(lock, "config/access.lua") {
         if let Some(doors) = access.get("doors").and_then(|v| v.as_object()) {
-            for (door_name, spec) in doors {
-                if spec.get("kind").and_then(|v| v.as_str()) != Some("mcp_door") {
+            let mut door_names: Vec<&String> = doors.keys().collect();
+            door_names.sort();
+            for door_name in door_names {
+                declared_doors.insert(door_name.clone());
+                let Some(spec) = doors.get(door_name) else { continue };
+                let kind = spec.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+                let mname = spec
+                    .get("mcp_name")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(door_name.as_str());
+                declared_doors.insert(mname.to_string());
+
+                if kind == "mcp_http" {
+                    let is_default = spec.get("default").and_then(|v| v.as_bool()) == Some(true);
+                    let listed = spec
+                        .get("positions")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| arr.iter().any(|x| x.as_str() == Some(position)))
+                        .unwrap_or(false);
+                    if is_default || listed {
+                        if let Some(url) = spec
+                            .get("url")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            out.insert(mname.to_string(), url.to_string());
+                        }
+                    }
+                    continue;
+                }
+
+                if kind != "mcp_door" {
                     continue;
                 }
                 let emit_dir = spec
-                    .get("emit_urls_dir")
+                    .get("emit_tokens_dir")
                     .and_then(|v| v.as_str())
+                    .or_else(|| spec.get("emit_urls_dir").and_then(|v| v.as_str()))
                     .map(expand_tilde)
                     .unwrap_or_else(|| state_dir.join("doors").join("mcp").join(door_name));
-                // Check if position is explicitly listed in a profile or if a default profile exists
+
                 let mut matched_identity: Option<String> = None;
-                let mut has_default = false;
+                let mut fallback_profile: Option<String> = spec
+                    .get("default_profile")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(String::from);
+
                 if let Some(profs) = spec.get("profiles").and_then(|v| v.as_object()) {
-                    for prof in profs.values() {
-                        if prof.get("default").and_then(|v| v.as_bool()) == Some(true) {
-                            has_default = true;
+                    let mut pnames: Vec<&String> = profs.keys().collect();
+                    pnames.sort();
+                    for pk in pnames {
+                        let Some(prof) = profs.get(pk) else { continue };
+                        if prof.get("default").and_then(|v| v.as_bool()) == Some(true)
+                            && fallback_profile.is_none()
+                        {
+                            fallback_profile = Some(pk.clone());
                         }
                         if let Some(pos_list) = prof.get("positions").and_then(|v| v.as_array()) {
                             if pos_list.iter().any(|x| x.as_str() == Some(position)) {
@@ -854,16 +963,21 @@ fn collect_position_door_urls(lock: &Value, state_dir: &Path, position: &str) ->
                         }
                     }
                 }
-                let try_ids: Vec<&str> = match matched_identity.as_deref() {
-                    Some(id) => vec![id, "default"],
-                    None if has_default => vec![position, "default"],
-                    None => vec![position],
+                if matched_identity.is_none() && fallback_profile.is_some() {
+                    matched_identity = Some("default".to_string());
+                }
+                let Some(id) = matched_identity else {
+                    continue;
                 };
-                for id in try_ids {
-                    if let Ok(raw) = fs::read_to_string(emit_dir.join(format!("{id}.url"))) {
+                let mut try_ids: Vec<&str> = vec![id.as_str()];
+                if id != "default" && fallback_profile.is_some() {
+                    try_ids.push("default");
+                }
+                for cand in try_ids {
+                    if let Ok(raw) = fs::read_to_string(emit_dir.join(format!("{cand}.url"))) {
                         let url = raw.trim().to_string();
                         if !url.is_empty() {
-                            out.insert(door_name.clone(), url);
+                            out.insert(mname.to_string(), url);
                             break;
                         }
                     }
@@ -872,7 +986,7 @@ fn collect_position_door_urls(lock: &Value, state_dir: &Path, position: &str) ->
         }
     }
 
-    // 2. Fallback directory scan for doors/mcp/<door>/<pos>.url and doors/<door>/<pos>.url
+    // 2. Fallback directory scan for undeclared doors under doors/mcp/<door>/<pos>.url and doors/<door>/<pos>.url
     for base in [state_dir.join("doors").join("mcp"), state_dir.join("doors")] {
         let Ok(rd) = fs::read_dir(&base) else { continue };
         for entry in rd.flatten() {
@@ -881,7 +995,7 @@ fn collect_position_door_urls(lock: &Value, state_dir: &Path, position: &str) ->
                 continue;
             }
             let door_name = entry.file_name().to_string_lossy().to_string();
-            if door_name == "mcp" || out.contains_key(&door_name) {
+            if door_name == "mcp" || out.contains_key(&door_name) || declared_doors.contains(&door_name) {
                 continue;
             }
             if let Ok(raw) = fs::read_to_string(dpath.join(format!("{position}.url"))) {
@@ -959,19 +1073,265 @@ fn transfer_session_history(transfer: &Value, tx: &mut FileTransaction) -> Resul
     Ok(Some(dst))
 }
 
-fn check_live_holder(state_dir: &Path, org: &str, position: &str) -> bool {
-    let hb_path = state_dir.join("relay-holders.json");
-    if let Ok(raw) = fs::read_to_string(&hb_path) {
-        if let Ok(v) = serde_json::from_str::<Value>(&raw) {
-            if let Some(arr) = v.as_array() {
-                return arr.iter().any(|h| {
-                    h.get("org").and_then(|x| x.as_str()) == Some(org)
-                        && h.get("position").and_then(|x| x.as_str()) == Some(position)
-                });
+const LIVE_SNAPSHOT_MAX_AGE_SECS: f64 = 120.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LiveHolderCheck {
+    Live,
+    Offline,
+    Unknown,
+}
+
+/// Exclusive per-project lifecycle lock backed by `O_CREAT | O_EXCL` with RAII cleanup.
+struct LifecycleLock {
+    path: PathBuf,
+}
+
+impl LifecycleLock {
+    fn acquire(project: &Path) -> Result<Self> {
+        let lock_path = project.join(".of-lifecycle.lock");
+        for attempt in 0..10 {
+            let res = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&lock_path);
+            match res {
+                Ok(mut f) => {
+                    use std::io::Write as _;
+                    let ts = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    let _ = writeln!(f, "pid={}\nts={}", std::process::id(), ts);
+                    let _ = f.sync_all();
+                    return Ok(Self { path: lock_path });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if attempt < 9 {
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                        continue;
+                    }
+                    let holder = fs::read_to_string(&lock_path)
+                        .unwrap_or_default()
+                        .replace('\n', ", ");
+                    bail!(
+                        "another lifecycle operation holds {} ({})",
+                        lock_path.display(),
+                        holder.trim_end_matches(", ")
+                    );
+                }
+                Err(e) => {
+                    return Err(anyhow!(
+                        "creating lifecycle lock {}: {e}",
+                        lock_path.display()
+                    ));
+                }
+            }
+        }
+        bail!("timed out acquiring lifecycle lock {}", lock_path.display())
+    }
+}
+
+impl Drop for LifecycleLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn sha256_file_hex(path: &Path) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    let bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    let mut h = Sha256::new();
+    h.update(&bytes);
+    Ok(hex::encode(h.finalize()))
+}
+
+fn verify_plan_revisions(
+    project: &Path,
+    expected_lock_sha: &str,
+    expected_org_sha: &str,
+) -> Result<()> {
+    let lock_path = project.join("Benchfile.lock");
+    let org_path = project.join("config").join("organization.lua");
+    let cur_lock_sha = sha256_file_hex(&lock_path)?;
+    if cur_lock_sha != expected_lock_sha {
+        bail!("Benchfile.lock changed concurrently after planning (expected {expected_lock_sha}, got {cur_lock_sha})");
+    }
+    let cur_org_sha = sha256_file_hex(&org_path)?;
+    if cur_org_sha != expected_org_sha {
+        bail!("config/organization.lua changed concurrently after planning (expected {expected_org_sha}, got {cur_org_sha})");
+    }
+    let drift = of_bench::check_lock(project)?;
+    if !drift.is_empty() {
+        bail!(
+            "config drifted concurrently before writing organization.lua ({} item(s))",
+            drift.len()
+        );
+    }
+    Ok(())
+}
+
+fn existing_position_holder(org_cfg: &Value, position: &str) -> (Option<String>, Option<String>) {
+    let positions = org_cfg.get("positions");
+    let mut entry: Option<&Value> = None;
+    if let Some(arr) = positions.and_then(|v| v.as_array()) {
+        entry = arr
+            .iter()
+            .find(|p| p.get("name").and_then(|n| n.as_str()) == Some(position));
+    } else if let Some(map) = positions.and_then(|v| v.as_object()) {
+        entry = map.get(position).or_else(|| {
+            map.values()
+                .find(|p| p.get("name").and_then(|n| n.as_str()) == Some(position))
+        });
+    }
+    let Some(holder) = entry.and_then(|p| p.get("holder")).and_then(|h| h.as_object()) else {
+        return (None, None);
+    };
+    let session = holder
+        .get("session")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let pane = holder
+        .get("pane")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    (session, pane)
+}
+
+fn resolve_terminal_bin(
+    explicit: Option<&str>,
+    terminal_name: Option<&str>,
+    adapters_cfg: &Value,
+) -> Option<String> {
+    if let Some(b) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(b.to_string());
+    }
+    if let Ok(env_b) = std::env::var("OF_TERMINAL_BIN") {
+        let t = env_b.trim();
+        if !t.is_empty() {
+            return Some(t.to_string());
+        }
+    }
+    let tname = terminal_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            adapters_cfg
+                .get("default_terminal")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+    if let Some(tn) = tname {
+        if let Some(bin) = adapters_cfg
+            .get("terminals")
+            .and_then(|t| t.get(tn))
+            .and_then(|t| t.get("binary"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(bin.to_string());
+        }
+    }
+    None
+}
+
+fn check_live_holder(
+    state_dir: &Path,
+    org: &str,
+    position: &str,
+    existing_session: Option<&str>,
+    existing_pane: Option<&str>,
+    terminal_bin: Option<&str>,
+) -> LiveHolderCheck {
+    // 1. Live terminal multiplexer query when a terminal binary is configured and responds cleanly.
+    if let Some(bin) = terminal_bin.filter(|s| !s.trim().is_empty()) {
+        if let Ok(out) = Command::new(bin)
+            .args(["agent", "list"])
+            .env("OF_AUTOMATION", "1")
+            .env("SSH_AUTH_SOCK", "")
+            .output()
+        {
+            if out.status.success() {
+                if let Ok(val) = serde_json::from_slice::<Value>(&out.stdout) {
+                    let arr = val
+                        .pointer("/result/agents")
+                        .or_else(|| val.get("agents"))
+                        .and_then(|v| v.as_array())
+                        .or_else(|| val.as_array());
+                    if let Some(agents) = arr {
+                        let is_live = agents.iter().any(|item| {
+                            let pane_match = existing_pane.is_some()
+                                && item.get("pane_id").and_then(|v| v.as_str()) == existing_pane;
+                            let sid = item
+                                .pointer("/agent_session/value")
+                                .or_else(|| item.get("session_id"))
+                                .and_then(|v| v.as_str());
+                            let sid_match = existing_session.is_some() && sid == existing_session;
+                            pane_match || sid_match
+                        });
+                        return if is_live {
+                            LiveHolderCheck::Live
+                        } else {
+                            LiveHolderCheck::Offline
+                        };
+                    }
+                }
             }
         }
     }
-    false
+
+    // 2. Fresh relay-holders.json snapshot produced by the relay loop.
+    let hb_path = state_dir.join("relay-holders.json");
+    if let Ok(raw) = fs::read_to_string(&hb_path) {
+        if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs_f64())
+                .unwrap_or(0.0);
+            if let Some(obj) = v.as_object() {
+                let at = obj.get("at").and_then(|x| x.as_f64()).unwrap_or(0.0);
+                if (now - at).abs() <= LIVE_SNAPSHOT_MAX_AGE_SECS {
+                    if let Some(arr) = obj.get("holders").and_then(|x| x.as_array()) {
+                        let is_live = arr.iter().any(|h| {
+                            h.get("org").and_then(|x| x.as_str()) == Some(org)
+                                && h.get("position").and_then(|x| x.as_str()) == Some(position)
+                        });
+                        return if is_live {
+                            LiveHolderCheck::Live
+                        } else {
+                            LiveHolderCheck::Offline
+                        };
+                    }
+                }
+            } else if let Some(arr) = v.as_array() {
+                let fresh_mtime = fs::metadata(&hb_path)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| std::time::SystemTime::now().duration_since(t).ok())
+                    .map(|age| age.as_secs_f64() <= LIVE_SNAPSHOT_MAX_AGE_SECS)
+                    .unwrap_or(false);
+                if fresh_mtime {
+                    let is_live = arr.iter().any(|h| {
+                        h.get("org").and_then(|x| x.as_str()) == Some(org)
+                            && h.get("position").and_then(|x| x.as_str()) == Some(position)
+                    });
+                    return if is_live {
+                        LiveHolderCheck::Live
+                    } else {
+                        LiveHolderCheck::Offline
+                    };
+                }
+            }
+        }
+    }
+
+    LiveHolderCheck::Unknown
 }
 
 fn sync_legacy_positions_yaml(
@@ -1015,6 +1375,13 @@ fn sync_legacy_positions_yaml(
 pub fn run_lifecycle(opts: LifecycleOpts) -> Result<Value> {
     let project = fs::canonicalize(&opts.project).unwrap_or(opts.project.clone());
 
+    // Serialize lifecycle applies across processes via an exclusive per-project lockfile.
+    let apply_guard = if opts.apply && opts.mode != LifecycleMode::Resume {
+        Some(LifecycleLock::acquire(&project)?)
+    } else {
+        None
+    };
+
     // Verify Benchfile.lock has zero drift before planning/mutating config/organization.lua
     // so manual edits made since the last lock are never silently overwritten.
     if opts.apply && opts.mode != LifecycleMode::Resume {
@@ -1026,6 +1393,15 @@ pub fn run_lifecycle(opts: LifecycleOpts) -> Result<Value> {
             );
         }
     }
+
+    let planned_revisions = if opts.apply && opts.mode != LifecycleMode::Resume {
+        Some((
+            sha256_file_hex(&project.join("Benchfile.lock"))?,
+            sha256_file_hex(&project.join("config").join("organization.lua"))?,
+        ))
+    } else {
+        None
+    };
 
     let lock = read_lock(&project)?;
     let verb = match opts.mode {
@@ -1055,7 +1431,31 @@ pub fn run_lifecycle(opts: LifecycleOpts) -> Result<Value> {
     let brief_path = project.join("registry").join("briefs").join(format!("{}.md", opts.position));
     let brief_text = fs::read_to_string(&brief_path).ok();
     let door_urls = collect_position_door_urls(&lock, &state_dir, &opts.position);
-    let live_holder = check_live_holder(&state_dir, &org_name, &opts.position);
+    let (existing_session, existing_pane) = existing_position_holder(&org_cfg, &opts.position);
+    let resolved_term_bin = resolve_terminal_bin(
+        opts.terminal_bin.as_deref(),
+        opts.terminal.as_deref(),
+        &adapters_cfg,
+    );
+    let live_check = check_live_holder(
+        &state_dir,
+        &org_name,
+        &opts.position,
+        existing_session.as_deref(),
+        existing_pane.as_deref(),
+        resolved_term_bin.as_deref(),
+    );
+    if opts.mode == LifecycleMode::Spawn
+        && !opts.force
+        && live_check == LiveHolderCheck::Unknown
+        && (existing_session.is_some() || existing_pane.is_some())
+    {
+        bail!(
+            "cannot verify whether existing holder for position {:?} is offline: no live terminal query or fresh presence snapshot available (use `carry` or pass `--force`)",
+            opts.position
+        );
+    }
+    let live_holder = live_check == LiveHolderCheck::Live;
     let new_session_id = uuid::Uuid::now_v7().to_string();
 
     let seq_ns = std::time::SystemTime::now()
@@ -1106,34 +1506,43 @@ pub fn run_lifecycle(opts: LifecycleOpts) -> Result<Value> {
         return Err(anyhow!("{msg}"));
     }
 
-    // Refuse to commit an unbound fresh session when the runtime allocates its own session ID
-    // and the caller did not supply `--session` (or `--force`).
+    // Never publish a sessionless holder to config/organization.lua:
+    // without --force, refuse outright; with --force, keep apply profile-only.
     let needs_capture = plan
         .get("needs_session_capture")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    if opts.apply && needs_capture && !opts.force {
+    let planned_session = plan
+        .get("session")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    let missing_session = needs_capture || planned_session.is_empty();
+    if opts.apply && opts.mode != LifecycleMode::Resume && missing_session && !opts.force {
         bail!(
             "fresh spawn for runtime {:?} has no session ID yet; start the session first or pass `--session <id>` before applying to config/organization.lua (or `--force` to write profile only)",
             plan.get("runtime").and_then(|v| v.as_str()).unwrap_or("?")
         );
     }
+    let publish_holder = !missing_session;
 
     let mut applied_files = Vec::new();
     let mut synced_legacy_yaml = false;
     let mut relocked = false;
+    let mut holder_published = false;
     let mut transferred_rollout: Option<String> = None;
+    let mut tx: Option<FileTransaction> = None;
 
     if opts.apply && opts.mode != LifecycleMode::Resume {
-        let mut tx = FileTransaction::new();
+        let mut file_tx = FileTransaction::new();
         let lock_path = project.join("Benchfile.lock");
-        tx.snapshot(&lock_path)?;
+        file_tx.snapshot(&lock_path)?;
 
         let apply_res: Result<()> = (|| {
             // 1. Transfer & verify session history BEFORE changing registry/profiles on cross-seat carry.
             if let Some(xfer) = plan.get("session_transfer") {
                 if xfer.is_object() {
-                    if let Some(dst) = transfer_session_history(xfer, &mut tx)? {
+                    if let Some(dst) = transfer_session_history(xfer, &mut file_tx)? {
                         transferred_rollout = Some(dst.display().to_string());
                     }
                 }
@@ -1147,28 +1556,29 @@ pub fn run_lifecycle(opts: LifecycleOpts) -> Result<Value> {
                     ) {
                         let mode = w.get("mode").and_then(|v| v.as_u64()).unwrap_or(0o600) as u32;
                         let dst = expand_tilde(p_str);
-                        tx.write(&dst, content.as_bytes(), mode)?;
+                        file_tx.write(&dst, content.as_bytes(), mode)?;
                         applied_files.push(dst.display().to_string());
                     }
                 }
             }
-            // 3. Re-verify source digest hasn't drifted while preparing, then write config/organization.lua.
-            let pre_write_drift = of_bench::check_lock(&project)?;
-            if !pre_write_drift.is_empty() {
-                bail!("config drifted concurrently before writing organization.lua");
+            // 3-5. Publish updated holder ONLY when a valid session ID exists.
+            if publish_holder {
+                if let Some((ref lock_sha, ref org_sha)) = planned_revisions {
+                    verify_plan_revisions(&project, lock_sha, org_sha)?;
+                }
+                if let Some(org_lua) = plan.get("updated_org_lua").and_then(|v| v.as_str()) {
+                    let dst = project.join("config").join("organization.lua");
+                    file_tx.write(&dst, org_lua.as_bytes(), 0o644)?;
+                    applied_files.push(dst.display().to_string());
+                    holder_published = true;
+                }
+                if let Some(holder) = plan.get("updated_holder") {
+                    synced_legacy_yaml =
+                        sync_legacy_positions_yaml(&project, &opts.position, holder, &mut file_tx)?;
+                }
+                let _ = of_bench::install_or_validate(&project, true)?;
+                relocked = true;
             }
-            if let Some(org_lua) = plan.get("updated_org_lua").and_then(|v| v.as_str()) {
-                let dst = project.join("config").join("organization.lua");
-                tx.write(&dst, org_lua.as_bytes(), 0o644)?;
-                applied_files.push(dst.display().to_string());
-            }
-            // 4. Sync legacy registry/positions.yaml if present.
-            if let Some(holder) = plan.get("updated_holder") {
-                synced_legacy_yaml = sync_legacy_positions_yaml(&project, &opts.position, holder, &mut tx)?;
-            }
-            // 5. Re-lock Benchfile.lock atomically.
-            let _ = of_bench::install_or_validate(&project, true)?;
-            relocked = true;
 
             // 6. If --exec with terminal binding, require binder success BEFORE launching harness.
             if opts.exec {
@@ -1193,10 +1603,14 @@ pub fn run_lifecycle(opts: LifecycleOpts) -> Result<Value> {
         })();
 
         if let Err(err) = apply_res {
-            tx.rollback();
+            file_tx.rollback();
             return Err(err);
         }
+        tx = Some(file_tx);
     }
+
+    // Release the apply lock before executing a potentially long-lived harness process.
+    drop(apply_guard);
 
     if opts.exec && opts.mode != LifecycleMode::Resume {
         if let Some(launch_argv) = plan.get("launch_argv").and_then(|v| v.as_array()) {
@@ -1222,9 +1636,21 @@ pub fn run_lifecycle(opts: LifecycleOpts) -> Result<Value> {
                         }
                     }
                 }
-                let status = cmd.status().with_context(|| format!("executing {prog}"))?;
-                if !status.success() {
-                    return Err(anyhow!("{prog} exited with {status}"));
+                let exec_res = cmd.status().with_context(|| format!("executing {prog}"));
+                let launch_err = match exec_res {
+                    Ok(status) if status.success() => None,
+                    Ok(status) => Some(anyhow!("{prog} exited with {status}")),
+                    Err(e) => Some(e),
+                };
+                if let Some(err) = launch_err {
+                    if let Some(ref file_tx) = tx {
+                        let _rb_lock = LifecycleLock::acquire(&project).ok();
+                        file_tx.rollback();
+                        return Err(err.context(
+                            "harness launch failed; rolled back applied holder/config changes",
+                        ));
+                    }
+                    return Err(err);
                 }
             }
         }
@@ -1242,6 +1668,7 @@ pub fn run_lifecycle(opts: LifecycleOpts) -> Result<Value> {
         "terminal_bind_argv": plan.get("terminal_bind_argv"),
         "transferred_rollout": transferred_rollout,
         "applied": opts.apply,
+        "holder_published": holder_published,
         "applied_files": applied_files,
         "synced_legacy_yaml": synced_legacy_yaml,
         "relocked": relocked,
@@ -1331,6 +1758,8 @@ depends {
             server_url: "http://127.0.0.1:8787".into(),
             org: Some("acme".into()),
             invite_code: None,
+            raw: false,
+            terms: None,
             set_default: false,
             tenant: "default".into(),
             config_dir: Some(cfg.clone()),
@@ -1350,6 +1779,319 @@ depends {
         assert!(orgs.contains("acme") && orgs.contains("http://127.0.0.1:8787"));
         let mode = fs::metadata(cfg.join("machine_ed25519")).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn build_enroll_consent_emits_typed_and_optional_raw_tiers() {
+        let typed = build_enroll_consent(&["acme".into()], false, "v1");
+        assert_eq!(typed["acme"]["tiers"], json!(["typed"]));
+        assert_eq!(typed["acme"]["terms"], "v1");
+
+        let with_raw = build_enroll_consent(&["acme".into(), "beta".into()], true, "v1");
+        assert_eq!(with_raw["acme"]["tiers"], json!(["typed", "raw"]));
+        assert_eq!(with_raw["beta"]["tiers"], json!(["typed", "raw"]));
+    }
+
+    #[test]
+    fn collect_position_door_urls_resolves_emit_tokens_dir_and_default_profile() {
+        let tmp = std::env::temp_dir().join(format!("of-door-url-test-{}", uuid::Uuid::now_v7()));
+        let tokens_dir = tmp.join("tokens-svc");
+        let urls_dir = tmp.join("urls-svc");
+        let restricted_dir = tmp.join("restricted-svc");
+        fs::create_dir_all(&tokens_dir).unwrap();
+        fs::create_dir_all(&urls_dir).unwrap();
+        fs::create_dir_all(&restricted_dir).unwrap();
+
+        fs::write(tokens_dir.join("acme_ops.url"), "http://127.0.0.1:9001/mcp\n").unwrap();
+        fs::write(tokens_dir.join("default.url"), "http://127.0.0.1:9001/default\n").unwrap();
+        fs::write(urls_dir.join("default.url"), "http://127.0.0.1:9002/default\n").unwrap();
+        fs::write(restricted_dir.join("acme_ops.url"), "http://127.0.0.1:9003/leak\n").unwrap();
+
+        let lock = json!({
+            "pkg-access": {
+                "configs": {
+                    "config/access.lua": {
+                        "values": {
+                            "doors": {
+                                "metrics_door": {
+                                    "kind": "mcp_door",
+                                    "mcp_name": "metrics",
+                                    "emit_tokens_dir": tokens_dir.display().to_string(),
+                                    "default_profile": "ro",
+                                    "profiles": {
+                                        "rw": { "positions": ["acme_ops"] },
+                                        "ro": { "default": true }
+                                    }
+                                },
+                                "legacy_door": {
+                                    "kind": "mcp_door",
+                                    "emit_urls_dir": urls_dir.display().to_string(),
+                                    "profiles": {
+                                        "ro": { "default": true }
+                                    }
+                                },
+                                "restricted_door": {
+                                    "kind": "mcp_door",
+                                    "emit_tokens_dir": restricted_dir.display().to_string(),
+                                    "profiles": {
+                                        "admin": { "positions": ["acme_admin"] }
+                                    }
+                                },
+                                "docs_http": {
+                                    "kind": "mcp_http",
+                                    "default": true,
+                                    "url": "http://127.0.0.1:9004/docs"
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        // acme_ops gets matched identity from emit_tokens_dir, default from emit_urls_dir,
+        // direct mcp_http URL, and does NOT get restricted_door
+        let ops_urls = collect_position_door_urls(&lock, &tmp, "acme_ops");
+        assert_eq!(ops_urls.get("metrics").map(String::as_str), Some("http://127.0.0.1:9001/mcp"));
+        assert_eq!(ops_urls.get("legacy_door").map(String::as_str), Some("http://127.0.0.1:9002/default"));
+        assert_eq!(ops_urls.get("docs_http").map(String::as_str), Some("http://127.0.0.1:9004/docs"));
+        assert!(!ops_urls.contains_key("restricted_door"));
+
+        // acme_other falls back to default_profile on emit_tokens_dir
+        let other_urls = collect_position_door_urls(&lock, &tmp, "acme_other");
+        assert_eq!(other_urls.get("metrics").map(String::as_str), Some("http://127.0.0.1:9001/default"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn lifecycle_lock_serializes_and_releases_on_drop() {
+        let tmp = std::env::temp_dir().join(format!("of-lclock-test-{}", uuid::Uuid::now_v7()));
+        fs::create_dir_all(&tmp).unwrap();
+        {
+            let _g1 = LifecycleLock::acquire(&tmp).unwrap();
+            assert!(tmp.join(".of-lifecycle.lock").is_file());
+            let err = LifecycleLock::acquire(&tmp);
+            assert!(err.is_err(), "second concurrent lock acquisition must fail");
+        }
+        assert!(!tmp.join(".of-lifecycle.lock").exists());
+        let _g2 = LifecycleLock::acquire(&tmp).unwrap();
+        drop(_g2);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn verify_plan_revisions_rejects_concurrent_drift() {
+        let tmp = std::env::temp_dir().join(format!("of-rev-test-{}", uuid::Uuid::now_v7()));
+        fs::create_dir_all(tmp.join("config")).unwrap();
+        let lock_path = tmp.join("Benchfile.lock");
+        let org_path = tmp.join("config/organization.lua");
+        fs::write(&lock_path, b"{\"a\":1}").unwrap();
+        fs::write(&org_path, b"return { organization = 'acme' }\n").unwrap();
+
+        let lock_sha = sha256_file_hex(&lock_path).unwrap();
+        let org_sha = sha256_file_hex(&org_path).unwrap();
+
+        // Mutate organization.lua after planning
+        fs::write(&org_path, b"return { organization = 'acme', changed = true }\n").unwrap();
+        let err = verify_plan_revisions(&tmp, &lock_sha, &org_sha);
+        assert!(err.is_err());
+        assert!(err.unwrap_err().to_string().contains("organization.lua changed concurrently"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn check_live_holder_reads_fresh_snapshot_and_reports_unknown_when_missing() {
+        let tmp = std::env::temp_dir().join(format!("of-live-test-{}", uuid::Uuid::now_v7()));
+        fs::create_dir_all(&tmp).unwrap();
+
+        assert_eq!(
+            check_live_holder(&tmp, "acme", "acme_ops", Some("ses-1"), None, None),
+            LiveHolderCheck::Unknown
+        );
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64();
+        fs::write(
+            tmp.join("relay-holders.json"),
+            serde_json::to_string(&json!({
+                "at": now,
+                "holders": [{ "org": "acme", "position": "acme_ops", "session_id": "ses-1" }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            check_live_holder(&tmp, "acme", "acme_ops", Some("ses-1"), None, None),
+            LiveHolderCheck::Live
+        );
+        assert_eq!(
+            check_live_holder(&tmp, "acme", "acme_dev", Some("ses-2"), None, None),
+            LiveHolderCheck::Offline
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn run_lifecycle_rolls_back_on_exec_failure_and_keeps_force_profile_only_without_session() {
+        let tmp = std::env::temp_dir().join(format!("of-lc-e2e-{}", uuid::Uuid::now_v7()));
+        let pkg_dir = tmp.join("pkgs").join("demo-lc");
+        fs::create_dir_all(pkg_dir.join("lib")).unwrap();
+        fs::create_dir_all(tmp.join("config")).unwrap();
+        let profile_out = tmp.join("profile.toml");
+
+        fs::write(
+            pkg_dir.join("Benchfile.spec"),
+            r#"
+package {
+  name = "demo-lc",
+  version = "1.0.0",
+  main = "main.lua",
+}
+"#,
+        )
+        .unwrap();
+        fs::write(
+            pkg_dir.join("main.lua"),
+            r#"
+config "config/organization.lua" { required = true }
+module "lifecycle_carry" { on = command "lifecycle_carry", run = "lib.lc:plan_carry" }
+module "lifecycle_spawn" { on = command "lifecycle_spawn", run = "lib.lc:plan_spawn" }
+"#,
+        )
+        .unwrap();
+        fs::write(
+            pkg_dir.join("lib").join("lc.lua"),
+            format!(
+                r#"
+local M = {{}}
+function M.plan_carry(ctx)
+  return {{
+    ok = true,
+    mode = "carry",
+    position = ctx.position,
+    runtime = "worker",
+    session = "ses-new-99",
+    cwd = ctx.project_dir,
+    launch_argv = {{ "/bin/sh", "-c", "exit 42" }},
+    launch_shell = "/bin/sh -c 'exit 42'",
+    profile_writes = {{ {{ path = {prof:?}, mode = 384, content = "profile = 'new'\n" }} }},
+    updated_holder = {{ kind = "agent", runtime = "worker", session = "ses-new-99" }},
+    updated_org_lua = "return {{\n  organization = \"acme\",\n  positions = {{\n    {{ name = \"acme_ops\", status = \"active\", holder = {{ kind = \"agent\", runtime = \"worker\", session = \"ses-new-99\" }} }},\n  }},\n}}\n",
+  }}
+end
+function M.plan_spawn(ctx)
+  return {{
+    ok = true,
+    mode = "spawn",
+    position = ctx.position,
+    runtime = "worker",
+    session = "",
+    needs_session_capture = true,
+    cwd = ctx.project_dir,
+    launch_argv = {{ "/bin/sh", "-c", "exit 0" }},
+    launch_shell = "/bin/sh -c 'exit 0'",
+    profile_writes = {{ {{ path = {prof:?}, mode = 384, content = "profile = 'force-only'\n" }} }},
+    updated_holder = {{ kind = "agent", runtime = "worker" }},
+    updated_org_lua = "return {{\n  organization = \"acme\",\n  positions = {{\n    {{ name = \"acme_ops\", status = \"active\", holder = {{ kind = \"agent\", runtime = \"worker\" }} }},\n  }},\n}}\n",
+  }}
+end
+return M
+"#,
+                prof = profile_out.display().to_string()
+            ),
+        )
+        .unwrap();
+
+        let orig_org = "return {\n  organization = \"acme\",\n  positions = {\n    { name = \"acme_ops\", status = \"active\", holder = { kind = \"agent\", runtime = \"worker\", session = \"ses-orig-1\" } },\n  },\n}\n";
+        fs::write(tmp.join("config/organization.lua"), orig_org).unwrap();
+        fs::write(
+            tmp.join("Benchfile"),
+            format!("package \"demo-lc\" {{ path = \"{}\" }}\n", pkg_dir.display()),
+        )
+        .unwrap();
+        of_bench::install_or_validate(&tmp, true).unwrap();
+        let orig_lock = fs::read_to_string(tmp.join("Benchfile.lock")).unwrap();
+
+        // 1. carry --apply --exec where harness exits 42 MUST roll back organization.lua, Benchfile.lock, and profile
+        let carry_err = run_lifecycle(LifecycleOpts {
+            mode: LifecycleMode::Carry,
+            project: tmp.clone(),
+            position: "acme_ops".into(),
+            runtime: Some("worker".into()),
+            session: Some("ses-new-99".into()),
+            account: None,
+            cwd: None,
+            pane: None,
+            model: None,
+            terminal: None,
+            terminal_bin: None,
+            state_dir: Some(tmp.join("state")),
+            apply: true,
+            exec: true,
+            force: false,
+            json_out: true,
+        });
+        assert!(carry_err.is_err());
+        assert_eq!(fs::read_to_string(tmp.join("config/organization.lua")).unwrap(), orig_org);
+        assert_eq!(fs::read_to_string(tmp.join("Benchfile.lock")).unwrap(), orig_lock);
+        assert!(!profile_out.exists(), "profile write must be rolled back on failed --exec");
+
+        // 2. spawn --apply --force with needs_session_capture=true writes profile ONLY without corrupting organization.lua
+        let force_res = run_lifecycle(LifecycleOpts {
+            mode: LifecycleMode::Spawn,
+            project: tmp.clone(),
+            position: "acme_ops".into(),
+            runtime: Some("worker".into()),
+            session: None,
+            account: None,
+            cwd: None,
+            pane: None,
+            model: None,
+            terminal: None,
+            terminal_bin: None,
+            state_dir: Some(tmp.join("state")),
+            apply: true,
+            exec: false,
+            force: true,
+            json_out: true,
+        })
+        .unwrap();
+        assert_eq!(force_res["holder_published"], false);
+        assert_eq!(fs::read_to_string(&profile_out).unwrap(), "profile = 'force-only'\n");
+        assert_eq!(fs::read_to_string(tmp.join("config/organization.lua")).unwrap(), orig_org);
+        assert_eq!(fs::read_to_string(tmp.join("Benchfile.lock")).unwrap(), orig_lock);
+
+        // 3. spawn without --force when existing session exists and no presence source is available MUST fail closed
+        let unknown_err = run_lifecycle(LifecycleOpts {
+            mode: LifecycleMode::Spawn,
+            project: tmp.clone(),
+            position: "acme_ops".into(),
+            runtime: Some("worker".into()),
+            session: None,
+            account: None,
+            cwd: None,
+            pane: None,
+            model: None,
+            terminal: None,
+            terminal_bin: None,
+            state_dir: Some(tmp.join("state")),
+            apply: false,
+            exec: false,
+            force: false,
+            json_out: true,
+        });
+        assert!(unknown_err.is_err());
+        assert!(unknown_err
+            .unwrap_err()
+            .to_string()
+            .contains("cannot verify whether existing holder"));
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }

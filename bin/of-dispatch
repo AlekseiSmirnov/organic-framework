@@ -133,6 +133,57 @@ def _dispatch_rust_pre_tool_use(org_path, stdin_bytes):
     return 0
 
 
+_NATIVE_STATUS_VALUE_FLAGS = ("--on", "--from", "--note", "--answered", "--done-task", "--reopen-task", "--org")
+_NATIVE_WHO_VALUE_FLAGS = ("--org",)
+
+
+def _flags_allowed(argv, allowed_flags, value_flags=()):
+    """True when every option token in `argv` is in `allowed_flags`, skipping values of `value_flags`."""
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--":
+            break
+        if a.startswith("-"):
+            flag = a.split("=", 1)[0]
+            if flag not in allowed_flags:
+                return False
+            if "=" not in a and flag in value_flags:
+                i += 2
+                continue
+        i += 1
+    return True
+
+
+def _native_cli_ok(args):
+    """Return True when `of <args...>` can run directly on native `of-rs cli`."""
+    verb = args[0] if args else ""
+    if verb == "status":
+        return (
+            len(args) >= 2
+            and args[1] in ("working", "waiting", "idle", "done")
+            and _flags_allowed(args[2:], _NATIVE_STATUS_VALUE_FLAGS, _NATIVE_STATUS_VALUE_FLAGS)
+        )
+    if verb == "who":
+        return _flags_allowed(args[1:], ("--org", "--json"), _NATIVE_WHO_VALUE_FLAGS)
+    if verb == "asks":
+        return not any(
+            a in ("answer", "answered", "withdraw", "reassign", "deliver", "deny", "reopen", "check")
+            or (a.startswith("-") and a not in ("--chat", "--all", "--org"))
+            for a in args[1:]
+        )
+    if verb == "send":
+        return not any(a in ("-h", "--help", "--grant", "--file", "--dry-run") for a in args[1:])
+    if verb == "inbox":
+        return "--mine" in args[1:] and not any(a in ("-h", "--help", "--taken", "--all", "--json") for a in args[1:])
+    if verb == "ask":
+        return not any(
+            a.startswith("-") and a.split("=", 1)[0] not in ("--options", "--to", "--from", "--blocking", "--tags", "--due", "--org")
+            for a in args[1:]
+        )
+    return False
+
+
 def main():
     if len(sys.argv) < 2:
         print("usage: of-dispatch <tool> [args...]", file=sys.stderr)
@@ -162,22 +213,7 @@ def main():
                 return _dispatch_rust_pre_tool_use(org_path, stdin_bytes)
             if has_lock and tool == "of" and os.environ.get("OF_USE_PYTHON") != "1":
                 of_rs = shutil.which("of-rs") or os.path.expanduser("~/.local/bin/of-rs")
-                verb = args[0] if args else ""
-                native_ok = (
-                    (verb == "status" and len(args) >= 2 and args[1] in ("working", "waiting", "idle", "done")
-                     and not any(a in ("-h", "--help", "--json") for a in args))
-                    or (verb == "who" and not any(a.startswith("-") and a != "--org" for a in args[1:]))
-                    or (verb == "asks" and not any(
-                        a in ("answer", "answered", "withdraw", "reassign", "deliver", "deny", "reopen", "check")
-                        or (a.startswith("-") and a not in ("--chat", "--all", "--org"))
-                        for a in args[1:]))
-                    or (verb == "send" and not any(a in ("-h", "--help", "--grant", "--file", "--dry-run") for a in args[1:]))
-                    or (verb == "inbox" and "--mine" in args[1:] and not any(a in ("-h", "--help", "--taken", "--all", "--json") for a in args[1:]))
-                    or (verb == "ask" and not any(
-                        a.startswith("-") and a.split("=", 1)[0] not in ("--options", "--to", "--from", "--blocking", "--tags", "--due", "--org")
-                        for a in args[1:]))
-                )
-                if native_ok and of_rs and os.path.isfile(of_rs):
+                if _native_cli_ok(args) and of_rs and os.path.isfile(of_rs):
                     env = dict(os.environ)
                     env["OF_IMPL_ACTIVE"] = res["name"]
                     if res.get("org") and not env.get("OF_ORG"):

@@ -45,8 +45,8 @@ class AnswerTest(unittest.TestCase):
             out.append((p["stream"].split("@")[0], p.get("answer"), p.get("via"), p.get("by")))
         return out
 
-    def add(self, kind, payload, ts, session="S1", position="of_a"):
-        rec = of_events.record(kind, payload, position=position, session=session, org="ofb")
+    def add(self, kind, payload, ts, session="S1", position="of_a", org="ofb"):
+        rec = of_events.record(kind, payload, position=position, session=session, org=org)
         rec["timestamp"] = ts
         of_store.add_event(self.conn, rec)
         return rec["of.event.id"]
@@ -1330,3 +1330,154 @@ class LeaveTest(RedeliverTest):
         self.assertEqual(of_asks_answer.redeliver_pass(self.conn, [], self.positions(), agents, bind,
                                                        now=self.now("2026-11-01T11:00:03Z"), deliver_fn=fake,
                                                        log=lambda m: None, events=set(), min_age=0), 0)
+
+    def test_reassigned_ask_routes_initial_delivery_and_retry_to_successor(self):
+        """Reassigned asks must deliver initial answers and retries to the active successor, never the retired
+        original asker or its stale session_id."""
+        aid = self.add("agent_question", {"detected_by": "declared", "source": "declared", "to": "founder",
+                                          "questions": [{"question": "Ship the release?"}]},
+                       "2026-11-01T10:00:00Z", session="S_OLD", position="demo_old", org="demo")
+        self.add("ask_reassigned", {"ask_id": aid, "from_position": "demo_old", "to_position": "demo_new",
+                                    "reason": "reorg handover", "by": "owner"},
+                 "2026-11-01T10:05:00Z", session=None, position="demo_new", org="demo")
+
+        # Even if a caller passes stale first_position/first_session from before the handover, recipients() resolves
+        # the effective successor and clears the retired asker's session.
+        self.assertEqual(of_asks_answer.recipients(self.conn, [aid], "demo_old", "S_OLD"),
+                         [("demo_new", None, [aid])])
+
+        # Initial answer delivery goes to demo_new's pane and live session, never demo_old or S_OLD.
+        positions = [
+            {"name": "demo_old", "_org": "demo", "status": "finished", "holder": {"session": "S_OLD"}},
+            {"name": "demo_new", "_org": "demo", "status": "active", "holder": {"session": "S_NEW"}},
+        ]
+        delivered = []
+        pane_calls = []
+        item = {"ids": [aid], "who": ["demo_old"], "kind": "question (declared)", "text": "Ship the release?",
+                "first": {"position": "demo_old"}}
+        with mock.patch.object(of_asks_answer, "deliver",
+                               side_effect=lambda pane, text, sess: delivered.append((pane, sess, text)) or "typed"), \
+                mock.patch.object(of_asks_answer, "live_session",
+                                  side_effect=lambda pos, ps: "S_NEW" if pos == "demo_new" else "S_OLD"), \
+                mock.patch.object(of_asks_answer, "not_the_owner", return_value=None), \
+                mock.patch.object(of_asks_answer, "ship_soon"):
+            ok, status = of_asks_answer.answer(
+                self.conn, item, "yes", positions,
+                pane_of=lambda pos: pane_calls.append(pos) or (f"w1:{pos}" if pos == "demo_new" else "w1:retired"),
+            )
+        self.assertTrue(ok, status)
+        self.assertEqual(pane_calls, ["demo_new"])
+        self.assertEqual(len(delivered), 1)
+        self.assertEqual((delivered[0][0], delivered[0][1]), ("w1:demo_new", "S_NEW"))
+
+        # Retry delivery (pending + redeliver_pass) also targets demo_new, never demo_old.
+        import time
+        now = time.time() + 10
+        got = of_asks_answer.pending(self.conn, [], positions, now, min_age=0)
+        self.assertEqual([d["position"] for d in got], ["demo_new"])
+        agents = [
+            {"name": "demo_old", "pane_id": "w1:retired", "agent_status": "idle", "agent_session": {"value": "S_OLD"}},
+            {"name": "demo_new", "pane_id": "w1:demo_new", "agent_status": "idle", "agent_session": {"value": "S_NEW"}},
+        ]
+        bind = lambda ps, ags: ([(p, a) for p in ps for a in ags if a["name"] == p["name"]], [], [])  # noqa: E731
+        retried = []
+        n = of_asks_answer.redeliver_pass(
+            self.conn, [], positions, agents, bind,
+            now=now,
+            deliver_fn=lambda pane, text, sess, sender, ch, skip: retried.append((pane, sess)) or (True, None),
+            log=lambda m: None, min_age=0,
+        )
+        self.assertEqual(n, 1)
+        self.assertEqual(retried, [("w1:demo_new", "S_NEW")])
+
+    def test_ask_reassigned_replay_rejects_mismatched_org_and_stale_from_position(self):
+        aid = self.add("agent_question", {"detected_by": "declared", "source": "declared", "to": "founder",
+                                          "questions": [{"question": "Approve?"}]},
+                       "2026-11-01T10:00:00Z", session="S1", position="demo_a", org="demo")
+        # Valid transfer: demo_a -> demo_b in org demo
+        self.add("ask_reassigned", {"ask_id": aid, "from_position": "demo_a", "to_position": "demo_b",
+                                    "reason": "handover 1", "by": "owner"},
+                 "2026-11-01T10:01:00Z", session=None, position="demo_b", org="demo")
+        # Stale/out-of-order transfer still naming demo_a as from_position must be ignored
+        self.add("ask_reassigned", {"ask_id": aid, "from_position": "demo_a", "to_position": "demo_stale",
+                                    "reason": "stale", "by": "owner"},
+                 "2026-11-01T10:02:00Z", session=None, position="demo_stale", org="demo")
+        # Cross-org transfer must be ignored even if from_position matches
+        self.add("ask_reassigned", {"ask_id": aid, "from_position": "demo_b", "to_position": "other_x",
+                                    "reason": "cross-org", "by": "owner"},
+                 "2026-11-01T10:03:00Z", session=None, position="other_x", org="other")
+
+        projected = {a["event_id"]: a for a in of_asks.project(of_asks.load(self.conn))}
+        self.assertEqual(projected[aid]["position"], "demo_b")
+        self.assertIsNone(projected[aid]["session_id"])
+        self.assertEqual(of_asks.effective_assignment(self.conn, aid, "demo_a", "S1", org="demo",
+                                                      ts="2026-11-01T10:00:00Z"),
+                         ("demo_b", None))
+
+        # Subsequent valid transfer demo_b -> demo_c in org demo succeeds
+        self.add("ask_reassigned", {"ask_id": aid, "from_position": "demo_b", "to_position": "demo_c",
+                                    "reason": "handover 2", "by": "owner"},
+                 "2026-11-01T10:04:00Z", session=None, position="demo_c", org="demo")
+        projected = {a["event_id"]: a for a in of_asks.project(of_asks.load(self.conn))}
+        self.assertEqual(projected[aid]["position"], "demo_c")
+        self.assertEqual(of_asks.effective_assignment(self.conn, aid, "demo_a", "S1", org="demo",
+                                                      ts="2026-11-01T10:00:00Z"),
+                         ("demo_c", None))
+
+    def test_cli_asks_reassign_validates_target_and_durable_emit(self):
+        import importlib.machinery
+        import importlib.util
+        import types
+        loader = importlib.machinery.SourceFileLoader("of_cli_reassign", os.path.join(HERE, "..", "bin", "of"))
+        of = importlib.util.module_from_spec(importlib.util.spec_from_loader("of_cli_reassign", loader))
+        loader.exec_module(of)
+        reg = [
+            {"name": "demo_old", "_org": "demo", "status": "parked"},
+            {"name": "demo_finished", "_org": "demo", "status": "finished"},
+            {"name": "demo_retired", "_org": "demo", "status": "retired"},
+            {"name": "demo_new", "_org": "demo", "status": "active"},
+            {"name": "demo_next", "_org": "demo", "status": "active"},
+            {"name": "other_active", "_org": "other", "status": "active"},
+        ]
+        saved = of._asks_actor, of._reconcile_ask_tokens, of._load_quiet, os.environ.get("OF_DB")
+        of._asks_actor = lambda: "owner"
+        of._reconcile_ask_tokens = lambda *a: None
+        of._load_quiet = lambda: reg
+        os.environ["OF_DB"] = os.path.join(self.tmp.name, "of.db")
+        try:
+            aid = self.add("agent_question", {"detected_by": "declared", "source": "declared", "to": "founder",
+                                              "questions": [{"question": "Keep going?"}]},
+                           "2026-11-01T10:00:00Z", session="S1", position="demo_old", org="demo")
+
+            def mk_args(target, ask_id=aid[-8:], from_position=None):
+                return types.SimpleNamespace(
+                    action="reassign", id=ask_id, to=target, from_position=from_position,
+                    reason=["reorg"], by="owner", watch=False, org=None, json=False, all=False,
+                )
+
+            # Reject unknown, parked, finished, retired, and cross-org target positions
+            for bad in ("demo_unknown", "demo_old", "demo_finished", "demo_retired", "other_active"):
+                with self.assertRaises(of.OfError):
+                    of.cmd_asks(mk_args(bad))
+            self.assertEqual(self.events("of.ask_reassigned"), [])
+
+            # If durable write fails (emit returns None), fail with OfError and never report success
+            with mock.patch.object(of_events, "emit", return_value=None):
+                with self.assertRaises(of.OfError):
+                    of.cmd_asks(mk_args("demo_new"))
+            self.assertEqual(self.events("of.ask_reassigned"), [])
+
+            # Valid reassignment succeeds and records accurate from_position + org
+            self.assertEqual(of.cmd_asks(mk_args("demo_new")), 0)
+            ev1 = self.events("of.ask_reassigned")
+            self.assertEqual(len(ev1), 1)
+            self.assertEqual((ev1[0][1]["from_position"], ev1[0][1]["to_position"]), ("demo_old", "demo_new"))
+
+            # A second reassignment records the current effective owner (demo_new) as from_position
+            self.assertEqual(of.cmd_asks(mk_args("demo_next")), 0)
+            ev2 = self.events("of.ask_reassigned")
+            self.assertEqual(len(ev2), 2)
+            self.assertEqual((ev2[1][1]["from_position"], ev2[1][1]["to_position"]), ("demo_new", "demo_next"))
+        finally:
+            of._asks_actor, of._reconcile_ask_tokens, of._load_quiet = saved[:3]
+            os.environ.pop("OF_DB") if saved[3] is None else os.environ.__setitem__("OF_DB", saved[3])

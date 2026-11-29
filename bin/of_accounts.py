@@ -42,6 +42,8 @@ def _parse_billing(billing=None, monthly_usd=None):
     if monthly_usd is not None:
         if isinstance(monthly_usd, bool) or not isinstance(monthly_usd, (int, float)) or monthly_usd < 0:
             raise AccountError(f"monthly_usd must be a non-negative number: {monthly_usd!r}")
+        if out.get("billing") == "api":
+            raise AccountError("monthly_usd only applies to subscription accounts, not billing='api'")
         out["monthly_usd"] = float(monthly_usd)
     return out
 
@@ -289,17 +291,31 @@ def add(name, config_dir=None, label=None, home=None, logged_in=None, ask=None, 
             es = [dict(e, home=tilde(e["home"], home)) for e in codex_seats(home)]
         else:
             es = entries(home)
+        existing = None
         for e in es:
             same = expand(e[key], home) == full
             if e["name"] == name and not same:
                 raise AccountError(f"the account {name} already exists, with the folder {e[key]}")
             if same and e["name"] != name:
                 raise AccountError(f"the folder {e[key]} is already the account {e['name']}")
+            if e["name"] == name:
+                existing = e
         os.makedirs(full, mode=0o700, exist_ok=True)
-        if not any(e["name"] == name for e in es):
+        if existing is None:
             entry = {k: v for k, v in (("name", name), (key, tilde(full, home)), ("label", label)) if v}
             entry.update(extra)
             es.append(entry)
+        else:
+            if label:
+                existing["label"] = label
+            if extra:
+                if "monthly_usd" in extra and "billing" not in extra and existing.get("billing") == "api":
+                    raise AccountError(
+                        f"account {name} has billing='api'; pass --billing subscription to set monthly_usd"
+                    )
+                if extra.get("billing") == "api" and "monthly_usd" not in extra:
+                    existing.pop("monthly_usd", None)
+                existing.update(extra)
         if codex:
             save(seats=es)
         else:
@@ -518,8 +534,8 @@ def main(argv):
                 for seat in codex_seats():
                     print(f"codex:{seat['name']}  {tilde(seat['home'])}")
         elif args.action == "add":
-            if args.codex and (args.config_dir or args.label or args.billing):
-                ap.error("--config-dir, --label and --billing apply to Claude accounts")
+            if args.codex and (args.config_dir or args.label or args.billing or args.monthly_usd is not None):
+                ap.error("--config-dir, --label, --billing and --monthly-usd apply to Claude accounts")
             if args.home and not args.codex:
                 ap.error("--home requires --codex")
             add(args.name, args.home if args.codex else args.config_dir, args.label, codex=args.codex,

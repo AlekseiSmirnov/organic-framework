@@ -256,16 +256,21 @@ if [ \"${{OF_USE_PYTHON:-0}}\" != \"1\" ] && [ -x \"{of_rs}\" ]; then\n\
   case \"$1\" in\n\
     status)\n\
       case \"$2\" in working|waiting|idle|done)\n\
-        for a in \"$@\"; do case \"$a\" in -h|--help|--json) {fallback_line} ;; esac; done\n\
-        exec \"{of_rs}\" cli \"$@\" ;;\n\
+        use_rs=1; s=0; skip=0\n\
+        for a in \"$@\"; do\n\
+          if [ \"$s\" = \"0\" ]; then s=1; continue; fi\n\
+          if [ \"$skip\" = \"1\" ]; then skip=0; continue; fi\n\
+          case \"$a\" in --on|--from|--note|--answered|--done-task|--reopen-task|--org) skip=1 ;; --on=*|--from=*|--note=*|--answered=*|--done-task=*|--reopen-task=*|--org=*) ;; -*) use_rs=0 ;; esac\n\
+        done\n\
+        [ \"$use_rs\" = \"1\" ] && exec \"{of_rs}\" cli \"$@\" ;;\n\
       esac ;;\n\
     asks)\n\
       use_rs=1; s=0\n\
       for a in \"$@\"; do if [ \"$s\" = \"0\" ]; then s=1; continue; fi; case \"$a\" in --chat|--all|--org) ;; -*|answer|answered|withdraw|reassign|deliver|deny|reopen|check) use_rs=0 ;; esac; done\n\
       [ \"$use_rs\" = \"1\" ] && exec \"{of_rs}\" cli \"$@\" ;;\n\
     who)\n\
-      use_rs=1; s=0\n\
-      for a in \"$@\"; do if [ \"$s\" = \"0\" ]; then s=1; continue; fi; case \"$a\" in --org) ;; -*) use_rs=0 ;; esac; done\n\
+      use_rs=1; s=0; skip=0\n\
+      for a in \"$@\"; do if [ \"$s\" = \"0\" ]; then s=1; continue; fi; if [ \"$skip\" = \"1\" ]; then skip=0; continue; fi; case \"$a\" in --org) skip=1 ;; --org=*|--json) ;; -*) use_rs=0 ;; esac; done\n\
       [ \"$use_rs\" = \"1\" ] && exec \"{of_rs}\" cli \"$@\" ;;\n\
     send)\n\
       use_rs=1; for a in \"$@\"; do case \"$a\" in -h|--help|--grant|--file|--dry-run) use_rs=0 ;; esac; done\n\
@@ -415,6 +420,11 @@ mod tests {
         assert!(dir.join(".local/bin/of").is_file());
         assert!(dir.join(".local/bin/of-hook").is_file());
         assert!(dir.join(".local/bin/of-statusline").is_file());
+
+        let of_shim = fs::read_to_string(dir.join(".local/bin/of")).unwrap();
+        assert!(of_shim.contains("--done-task"));
+        assert!(of_shim.contains("--reopen-task"));
+        assert!(of_shim.contains("--org=*|--json"));
 
         let ly = fs::read_to_string(dir.join(".config/of/listen.yaml")).unwrap();
         let parsed: crate::listen::ListenConfig = serde_yaml::from_str(&ly).unwrap();

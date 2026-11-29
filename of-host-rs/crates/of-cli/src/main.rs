@@ -67,6 +67,10 @@ enum Cmd {
         #[arg(long)]
         invite: Option<String>,
         #[arg(long)]
+        raw: bool,
+        #[arg(long)]
+        terms: Option<String>,
+        #[arg(long)]
         set_default: bool,
         #[arg(long, default_value = "default")]
         tenant: String,
@@ -337,6 +341,10 @@ enum HotCliCmd {
         note: Option<String>,
         #[arg(long = "answered")]
         answered: Vec<String>,
+        #[arg(long = "done-task")]
+        done_task: Option<String>,
+        #[arg(long = "reopen-task")]
+        reopen_task: Option<String>,
         #[arg(long)]
         org: Option<String>,
     },
@@ -395,6 +403,8 @@ enum HotCliCmd {
     Who {
         #[arg(long)]
         org: Option<String>,
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -646,6 +656,8 @@ async fn main() -> Result<()> {
             server,
             org,
             invite,
+            raw,
+            terms,
             set_default,
             tenant,
             config_dir,
@@ -656,6 +668,8 @@ async fn main() -> Result<()> {
                 server_url: server,
                 org,
                 invite_code: invite,
+                raw,
+                terms,
                 set_default,
                 tenant,
                 config_dir,
@@ -956,6 +970,8 @@ async fn main() -> Result<()> {
                 from,
                 note,
                 answered,
+                done_task,
+                reopen_task,
                 org,
             } => {
                 of_server::cli_ops::cmd_status(of_server::cli_ops::StatusArgs {
@@ -964,6 +980,8 @@ async fn main() -> Result<()> {
                     from,
                     note,
                     answered,
+                    done_task,
+                    reopen_task,
                     org,
                 })
                 .await?
@@ -1020,8 +1038,8 @@ async fn main() -> Result<()> {
                 of_server::cli_ops::cmd_inbox(of_server::cli_ops::InboxArgs { from, take, org })
                     .await?
             }
-            HotCliCmd::Who { org } => {
-                of_server::cli_ops::cmd_who(of_server::cli_ops::WhoArgs { org }).await?
+            HotCliCmd::Who { org, json } => {
+                of_server::cli_ops::cmd_who(of_server::cli_ops::WhoArgs { org, json }).await?
             }
         },
         Cmd::Statusline => of_server::cli_ops::cmd_statusline()?,
@@ -1502,5 +1520,65 @@ mod tests {
             .map(String::from)
             .collect();
         assert_eq!(find_denied_subcmd(&ok, &rules), None);
+    }
+
+    #[test]
+    fn cli_parses_done_task_reopen_task_and_who_json() {
+        let parsed = Cli::try_parse_from([
+            "of-rs",
+            "cli",
+            "status",
+            "working",
+            "--done-task",
+            "AC-42",
+            "--note",
+            "verified",
+        ])
+        .unwrap();
+        match parsed.cmd {
+            Cmd::Cli {
+                sub:
+                    HotCliCmd::Status {
+                        state,
+                        done_task,
+                        reopen_task,
+                        note,
+                        ..
+                    },
+            } => {
+                assert_eq!(state, "working");
+                assert_eq!(done_task.as_deref(), Some("AC-42"));
+                assert_eq!(reopen_task, None);
+                assert_eq!(note.as_deref(), Some("verified"));
+            }
+            _ => panic!("expected HotCliCmd::Status"),
+        }
+
+        let parsed_reopen = Cli::try_parse_from([
+            "of-rs",
+            "cli",
+            "status",
+            "working",
+            "--reopen-task",
+            "AC-43",
+        ])
+        .unwrap();
+        match parsed_reopen.cmd {
+            Cmd::Cli {
+                sub: HotCliCmd::Status { reopen_task, .. },
+            } => assert_eq!(reopen_task.as_deref(), Some("AC-43")),
+            _ => panic!("expected HotCliCmd::Status"),
+        }
+
+        let parsed_who = Cli::try_parse_from(["of-rs", "cli", "who", "--org", "acme", "--json"]).unwrap();
+        match parsed_who.cmd {
+            Cmd::Cli {
+                sub: HotCliCmd::Who { org, json },
+            } => {
+                assert_eq!(org.as_deref(), Some("acme"));
+                assert!(json);
+            }
+            _ => panic!("expected HotCliCmd::Who"),
+        }
     }
 }

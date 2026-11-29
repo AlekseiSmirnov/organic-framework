@@ -209,11 +209,19 @@ function M.project_and_group(events)
       local a = pl.ask_id and by_id[pl.ask_id] or nil
       local new_pos = type(pl.to_position) == "string" and trim(pl.to_position) or ""
       if a and new_pos ~= "" and (a.state == "open" or a.state == "escalated" or a.state == "claimed") then
-        a.reassigned_from = a.reassigned_from or a.position
-        a.position = new_pos
-        a.reassigned_at = r.ts
-        if type(pl.reason) == "string" and #pl.reason > 0 then
-          a.reassigned_reason = pl.reason
+        local r_org = type(r.org) == "string" and trim(r.org) or ""
+        local a_org = type(a.org) == "string" and trim(a.org) or ""
+        local org_ok = (r_org == "" or a_org == "" or r_org == a_org)
+        local from_pos = type(pl.from_position) == "string" and trim(pl.from_position) or ""
+        local cur_pos = type(a.position) == "string" and trim(a.position) or ""
+        local from_ok = (from_pos == "" or from_pos == cur_pos)
+        if org_ok and from_ok then
+          a.reassigned_from = a.reassigned_from or a.position
+          a.position = new_pos
+          a.reassigned_at = r.ts
+          if type(pl.reason) == "string" and #pl.reason > 0 then
+            a.reassigned_reason = pl.reason
+          end
         end
       end
     elseif name == "of.ask_amended" then

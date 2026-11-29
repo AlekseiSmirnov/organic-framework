@@ -129,3 +129,21 @@ jobs:
           AUTH_BODY=$(curl -sf -H "Authorization: Bearer $TOK" "http://127.0.0.1:$PORT/ui")
           grep -Fq "Organic Framework" <<<"$AUTH_BODY"
           echo "CLEAN STRANGER CI SMOKE: 100% PASS"
+
+      - name: Run of-org-topology Lua Bench test suite
+        env:
+          OF_AUTOMATION: "1"
+          SSH_AUTH_SOCK: ""
+        run: |
+          OF_RS_BIN="$PWD/of-host-rs/target/release/of-rs" \
+          PACKAGES_DIR="$PWD/packages" \
+            bash packages/of-org-topology/tests/run.sh
+
+      - name: Run of-alerts Lua Bench test suite
+        env:
+          OF_AUTOMATION: "1"
+          SSH_AUTH_SOCK: ""
+        run: |
+          OF_RS_BIN="$PWD/of-host-rs/target/release/of-rs" \
+          PACKAGES_DIR="$PWD/packages" \
+            bash packages/of-alerts/tests/run.sh

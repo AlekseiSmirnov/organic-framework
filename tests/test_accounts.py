@@ -167,6 +167,34 @@ class Accounts(unittest.TestCase):
             of_accounts.add("bad1", home=self.home, logged_in=True, billing="free", log=lambda m: None)
         with self.assertRaises(of_accounts.AccountError):
             of_accounts.add("bad2", home=self.home, logged_in=True, monthly_usd=-10, log=lambda m: None)
+        with self.assertRaises(of_accounts.AccountError):
+            of_accounts.add("bad3", home=self.home, logged_in=True, billing="api", monthly_usd=50, log=lambda m: None)
+
+    def test_add_updates_billing_metadata_on_existing_account(self):
+        # Discovered existing folder 'a' gets billing metadata saved cleanly instead of being silently ignored
+        of_accounts.add("a", home=self.home, logged_in=True, billing="subscription", monthly_usd=200,
+                        label="team seat", log=lambda m: None)
+        by_name = {e["name"]: e for e in of_accounts.load()}
+        self.assertEqual(by_name["a"]["billing"], "subscription")
+        self.assertEqual(by_name["a"]["monthly_usd"], 200.0)
+        self.assertEqual(by_name["a"]["label"], "team seat")
+        # Updating monthly_usd alone on an existing subscription account persists
+        of_accounts.add("a", home=self.home, logged_in=True, monthly_usd=250, log=lambda m: None)
+        by_name = {e["name"]: e for e in of_accounts.load()}
+        self.assertEqual((by_name["a"]["billing"], by_name["a"]["monthly_usd"]), ("subscription", 250.0))
+        # Switching an existing subscription account to api clears stale monthly_usd
+        of_accounts.add("a", home=self.home, logged_in=True, billing="api", log=lambda m: None)
+        by_name = {e["name"]: e for e in of_accounts.load()}
+        self.assertEqual(by_name["a"]["billing"], "api")
+        self.assertNotIn("monthly_usd", by_name["a"])
+        # Setting monthly_usd against an existing api account without changing --billing fails clearly
+        with self.assertRaises(of_accounts.AccountError):
+            of_accounts.add("a", home=self.home, logged_in=True, monthly_usd=100, log=lambda m: None)
+        # Explicitly switching back to subscription + monthly_usd succeeds
+        of_accounts.add("a", home=self.home, logged_in=True, billing="subscription", monthly_usd=100,
+                        log=lambda m: None)
+        by_name = {e["name"]: e for e in of_accounts.load()}
+        self.assertEqual((by_name["a"]["billing"], by_name["a"]["monthly_usd"]), ("subscription", 100.0))
 
 
 class OfClaude(unittest.TestCase):

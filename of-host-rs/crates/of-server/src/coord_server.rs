@@ -224,6 +224,7 @@ fn default_max_body() -> usize {
 struct MachineRow {
     machine_id: String,
     orgs: Vec<String>,
+    raw_orgs: Vec<String>,
     tenant: bool,
     person: Option<String>,
 }
@@ -487,11 +488,13 @@ fn auth_machine(db: &Arc<Mutex<Connection>>, headers: &HeaderMap) -> Option<Mach
         )
         .optional()
         .ok()?;
-    let (machine_id, orgs_s, _raw_s, tenant_i, person) = row?;
+    let (machine_id, orgs_s, raw_s, tenant_i, person) = row?;
     let orgs: Vec<String> = serde_json::from_str(&orgs_s).unwrap_or_default();
+    let raw_orgs: Vec<String> = serde_json::from_str(&raw_s).unwrap_or_default();
     Some(MachineRow {
         machine_id,
         orgs,
+        raw_orgs,
         tenant: tenant_i != 0,
         person,
     })
@@ -780,6 +783,7 @@ async fn handle_post_batches(
         }
 
         let joined: HashSet<String> = m.orgs.iter().cloned().collect();
+        let joined_raw: HashSet<String> = m.raw_orgs.iter().cloned().collect();
         let mut accepted = 0i64;
         let mut duplicates = 0i64;
         let mut rejected: Vec<Value> = Vec::new();
@@ -862,16 +866,41 @@ async fn handle_post_batches(
                         }
                     }
                 }
-            } else if matches!(rtype, "transcript_record" | "hook_record" | "runtime_record") {
-                let rec_id = data
+            } else if matches!(rtype, "transcript_record" | "blob" | "hook_record" | "runtime_record") {
+                let is_raw_record = matches!(rtype, "transcript_record" | "blob");
+                let raw_consented = m.tenant || (!org.is_empty() && joined_raw.contains(org));
+                if is_raw_record && !raw_consented {
+                    rejected.push(json!({
+                        "index": idx,
+                        "reason": format!(
+                            "raw tier not consented for organization {}",
+                            if org.is_empty() { "missing" } else { org }
+                        )
+                    }));
+                    continue;
+                }
+                let mut clean_data = data.clone();
+                if !raw_consented && clean_data.contains_key("raw") {
+                    clean_data.insert("raw".into(), Value::String(String::new()));
+                }
+                let rec_id = clean_data
                     .get("record_id")
-                    .or_else(|| data.get("id"))
-                    .or_else(|| data.get("event_id"))
+                    .or_else(|| clean_data.get("id"))
+                    .or_else(|| clean_data.get("event_id"))
+                    .or_else(|| clean_data.get("blob_id"))
+                    .or_else(|| clean_data.get("sha256"))
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
-                let ts = data.get("ts").or_else(|| data.get("received_at")).and_then(|v| v.as_str()).unwrap_or("");
-                let host_id = data.get("host_id").and_then(|v| v.as_str()).unwrap_or(&m.machine_id);
-                let body_str = serde_json::to_string(data).map_err(|e| e.to_string())?;
+                let ts = clean_data
+                    .get("ts")
+                    .or_else(|| clean_data.get("received_at"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let host_id = clean_data
+                    .get("host_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&m.machine_id);
+                let body_str = serde_json::to_string(&clean_data).map_err(|e| e.to_string())?;
                 let mut h = Sha256::new();
                 h.update(format!("{rtype}\x1f{org}\x1f{rec_id}\x1f").as_bytes());
                 if rec_id.is_empty() {
@@ -899,11 +928,21 @@ async fn handle_post_batches(
         }
         let rej_json = serde_json::to_string(&rejected).unwrap_or_else(|_| "[]".into());
         let by_org_json = serde_json::to_string(&by_org).unwrap_or_else(|_| "{}".into());
+        let mut tiers_by_org = serde_json::Map::new();
+        for o in by_org.keys() {
+            let t = if m.tenant || joined_raw.contains(o) {
+                json!(["typed", "raw"])
+            } else {
+                json!(["typed"])
+            };
+            tiers_by_org.insert(o.clone(), t);
+        }
+        let tiers_json = serde_json::to_string(&Value::Object(tiers_by_org)).unwrap_or_else(|_| "{}".into());
         tx.execute(
             "INSERT INTO batches (batch_id, machine_id, body_sha, state, accepted, rejected, by_org,
               created_at, committed_at, attempts, tiers, duplicates)
-             VALUES (?1, ?2, ?3, 'committed', ?4, ?5, ?6, ?7, ?7, 1, '{}', ?8)",
-            params![batch_id, m.machine_id, body_sha, accepted, rej_json, by_org_json, now_s, duplicates],
+             VALUES (?1, ?2, ?3, 'committed', ?4, ?5, ?6, ?7, ?7, 1, ?8, ?9)",
+            params![batch_id, m.machine_id, body_sha, accepted, rej_json, by_org_json, now_s, tiers_json, duplicates],
         )
         .map_err(|e| e.to_string())?;
         // Opportunistic prune of coord older than retention
@@ -2214,6 +2253,110 @@ async fn handle_post_invites(
     )
 }
 
+fn validate_enroll_consent(
+    consent: &Value,
+    orgs: &[String],
+    raw_allowed: &[String],
+) -> std::result::Result<(Value, Vec<String>), (StatusCode, Json<Value>)> {
+    let Some(map) = consent.as_object() else {
+        return Err(problem(
+            StatusCode::BAD_REQUEST,
+            "consent",
+            format!("consent must name exactly the organizations {:?}", orgs),
+        ));
+    };
+    let expected_orgs: HashSet<&str> = orgs.iter().map(String::as_str).collect();
+    let got_orgs: HashSet<&str> = map.keys().map(String::as_str).collect();
+    if got_orgs != expected_orgs {
+        return Err(problem(
+            StatusCode::BAD_REQUEST,
+            "consent",
+            format!("consent must name exactly the organizations {:?}", orgs),
+        ));
+    }
+    let allowed_raw_set: HashSet<&str> = raw_allowed.iter().map(String::as_str).collect();
+    let mut normalized = serde_json::Map::new();
+    let mut selected_raw: Vec<String> = Vec::new();
+    let ts = now_iso();
+
+    for org in orgs {
+        let Some(entry) = map.get(org).and_then(|v| v.as_object()) else {
+            return Err(problem(
+                StatusCode::BAD_REQUEST,
+                "consent",
+                format!("{org}: consent entry must be an object with tiers and terms"),
+            ));
+        };
+        let tiers_arr = entry
+            .get("tiers")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| {
+                problem(
+                    StatusCode::BAD_REQUEST,
+                    "consent",
+                    format!("{org}: tiers must include typed and only [\"typed\", \"raw\"]"),
+                )
+            })?;
+        let mut has_typed = false;
+        let mut has_raw = false;
+        for t in tiers_arr {
+            match t.as_str() {
+                Some("typed") => has_typed = true,
+                Some("raw") => has_raw = true,
+                _ => {
+                    return Err(problem(
+                        StatusCode::BAD_REQUEST,
+                        "consent",
+                        format!("{org}: tiers must include typed and only [\"typed\", \"raw\"]"),
+                    ));
+                }
+            }
+        }
+        if !has_typed {
+            return Err(problem(
+                StatusCode::BAD_REQUEST,
+                "consent",
+                format!("{org}: tiers must include typed and only [\"typed\", \"raw\"]"),
+            ));
+        }
+        if has_raw && !allowed_raw_set.contains(org.as_str()) {
+            return Err(problem(
+                StatusCode::FORBIDDEN,
+                "consent",
+                format!("{org}: the raw tier is not offered by this invite"),
+            ));
+        }
+        let terms = entry
+            .get("terms")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim())
+            .unwrap_or("");
+        if terms != "v1" {
+            return Err(problem(
+                StatusCode::BAD_REQUEST,
+                "terms",
+                format!("{org}: unknown terms version {terms:?}"),
+            ));
+        }
+        let canonical_tiers: Vec<&str> = if has_raw {
+            selected_raw.push(org.clone());
+            vec!["typed", "raw"]
+        } else {
+            vec!["typed"]
+        };
+        normalized.insert(
+            org.clone(),
+            json!({
+                "tiers": canonical_tiers,
+                "terms": terms,
+                "at": ts,
+            }),
+        );
+    }
+    selected_raw.sort();
+    Ok((Value::Object(normalized), selected_raw))
+}
+
 async fn handle_post_enroll(
     State(st): State<Arc<CoordState>>,
     Json(body): Json<Value>,
@@ -2258,6 +2401,9 @@ async fn handle_post_enroll(
                 format!("machine_id {mid:?} is already enrolled"),
             ));
         }
+        let orgs: Vec<String> = serde_json::from_str(&orgs_s).unwrap_or_default();
+        let raw_allowed: Vec<String> = serde_json::from_str(&raw_s).unwrap_or_default();
+        let (norm_consent, selected_raw_orgs) = validate_enroll_consent(&consent, &orgs, &raw_allowed)?;
         let changed = tx
             .execute(
                 "UPDATE invites SET used_at = ?1, used_by = ?2 WHERE code_sha = ?3 AND used_at IS NULL",
@@ -2267,8 +2413,7 @@ async fn handle_post_enroll(
         if changed != 1 {
             return Err(problem(StatusCode::GONE, "used_code", "the invite was used or has expired"));
         }
-        let orgs: Vec<String> = serde_json::from_str(&orgs_s).unwrap_or_default();
-        let raw_allowed: Vec<String> = serde_json::from_str(&raw_s).unwrap_or_default();
+        let selected_raw_s = serde_json::to_string(&selected_raw_orgs).unwrap_or_else(|_| "[]".into());
         tx.execute(
             "INSERT INTO machines (machine_id, pubkey, orgs, raw_orgs, tenant, enrolled_at, revoked_at, person, allowed_raw, consent)
              VALUES (?1,?2,?3,?4,0,?5,NULL,?6,?7,?8)",
@@ -2276,17 +2421,17 @@ async fn handle_post_enroll(
                 mid,
                 pubkey,
                 orgs_s,
-                raw_s,
+                selected_raw_s,
                 now_iso(),
                 person,
                 serde_json::to_string(&raw_allowed).unwrap_or_else(|_| "[]".into()),
-                serde_json::to_string(&consent).unwrap_or_else(|_| "{}".into()),
+                serde_json::to_string(&norm_consent).unwrap_or_else(|_| "{}".into()),
             ],
         )
         .map_err(|e| problem(StatusCode::CONFLICT, "conflict", format!("enroll failed: {e}")))?;
         tx.commit()
             .map_err(|e| problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", format!("commit failed: {e}")))?;
-        Ok(json!({ "machine_id": mid, "orgs": orgs, "raw_orgs": raw_allowed, "person": person }))
+        Ok(json!({ "machine_id": mid, "orgs": orgs, "raw_orgs": selected_raw_orgs, "person": person }))
     })
     .await;
 
@@ -2868,6 +3013,243 @@ mod tests {
             .unwrap();
         let (ncode, _) = read_json(app.clone().oneshot(nan_req).await.unwrap()).await;
         assert_eq!(ncode, StatusCode::OK);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn enroll_validates_consent_tiers_and_batch_enforces_raw_consent() {
+        let (st, tok, tmp) = test_state();
+        let app = build_coord_router(Arc::clone(&st));
+
+        // Create invite allowing raw for acme, typed-only for beta
+        let inv_req = Request::builder()
+            .method("POST")
+            .uri("/v1/invites")
+            .header("authorization", format!("Bearer {tok}"))
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "orgs": ["acme"],
+                    "raw_allowed": [],
+                    "person": "alice"
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let (icode, ibody) = read_json(app.clone().oneshot(inv_req).await.unwrap()).await;
+        assert_eq!(icode, StatusCode::OK);
+        let code_typed_only = ibody["code"].as_str().unwrap().to_string();
+
+        // 1. Empty consent MUST fail 400 and NOT burn the invite
+        let bad_empty = Request::builder()
+            .method("POST")
+            .uri("/v1/enroll")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "code": code_typed_only,
+                    "machine_id": "m_typed",
+                    "pubkey": "ssh-ed25519 AAAA_TYPED",
+                    "consent": {}
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let (c1, _) = read_json(app.clone().oneshot(bad_empty).await.unwrap()).await;
+        assert_eq!(c1, StatusCode::BAD_REQUEST);
+
+        // 2. Escalating to raw when invite does not allow raw MUST fail 403 and NOT burn invite
+        let bad_raw = Request::builder()
+            .method("POST")
+            .uri("/v1/enroll")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "code": code_typed_only,
+                    "machine_id": "m_typed",
+                    "pubkey": "ssh-ed25519 AAAA_TYPED",
+                    "consent": { "acme": { "tiers": ["typed", "raw"], "terms": "v1" } }
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let (c2, _) = read_json(app.clone().oneshot(bad_raw).await.unwrap()).await;
+        assert_eq!(c2, StatusCode::FORBIDDEN);
+
+        // 3. Valid typed-only consent succeeds and sets raw_orgs = []
+        let ok_typed = Request::builder()
+            .method("POST")
+            .uri("/v1/enroll")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "code": code_typed_only,
+                    "machine_id": "m_typed",
+                    "pubkey": "ssh-ed25519 AAAA_TYPED",
+                    "consent": { "acme": { "tiers": ["typed"], "terms": "v1" } }
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let (c3, b3) = read_json(app.clone().oneshot(ok_typed).await.unwrap()).await;
+        assert_eq!(c3, StatusCode::OK);
+        assert_eq!(b3["raw_orgs"], json!([]));
+
+        // 4. Invite offering raw_allowed=["acme"] where client chooses typed-only MUST store raw_orgs=[]
+        let inv2_req = Request::builder()
+            .method("POST")
+            .uri("/v1/invites")
+            .header("authorization", format!("Bearer {tok}"))
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "orgs": ["acme"],
+                    "raw_allowed": ["acme"],
+                    "person": "bob"
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let (_, i2body) = read_json(app.clone().oneshot(inv2_req).await.unwrap()).await;
+        let code_raw_opt = i2body["code"].as_str().unwrap().to_string();
+
+        let opt_out = Request::builder()
+            .method("POST")
+            .uri("/v1/enroll")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "code": code_raw_opt,
+                    "machine_id": "m_optout",
+                    "pubkey": "ssh-ed25519 AAAA_OPTOUT",
+                    "consent": { "acme": { "tiers": ["typed"], "terms": "v1" } }
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let (c4, b4) = read_json(app.clone().oneshot(opt_out).await.unwrap()).await;
+        assert_eq!(c4, StatusCode::OK);
+        assert_eq!(b4["raw_orgs"], json!([]));
+
+        // 5. Invite offering raw_allowed=["acme"] where client opts into raw stores raw_orgs=["acme"]
+        let inv3_req = Request::builder()
+            .method("POST")
+            .uri("/v1/invites")
+            .header("authorization", format!("Bearer {tok}"))
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "orgs": ["acme"],
+                    "raw_allowed": ["acme"],
+                    "person": "carol"
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let (_, i3body) = read_json(app.clone().oneshot(inv3_req).await.unwrap()).await;
+        let code_raw_in = i3body["code"].as_str().unwrap().to_string();
+
+        let opt_in = Request::builder()
+            .method("POST")
+            .uri("/v1/enroll")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "code": code_raw_in,
+                    "machine_id": "m_raw",
+                    "pubkey": "ssh-ed25519 AAAA_RAW",
+                    "consent": { "acme": { "tiers": ["typed", "raw"], "terms": "v1" } }
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let (c5, b5) = read_json(app.clone().oneshot(opt_in).await.unwrap()).await;
+        assert_eq!(c5, StatusCode::OK);
+        assert_eq!(b5["raw_orgs"], json!(["acme"]));
+
+        // Mint bearer tokens for m_optout (no raw consent) and m_raw (raw consented)
+        {
+            let conn = st.db.lock().unwrap();
+            conn.execute(
+                "INSERT INTO tokens (token_sha, machine_id, expires) VALUES (?1, 'm_optout', ?2)",
+                params![sha256_hex(b"tok-optout"), now_epoch() + 3600.0],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO tokens (token_sha, machine_id, expires) VALUES (?1, 'm_raw', ?2)",
+                params![sha256_hex(b"tok-raw"), now_epoch() + 3600.0],
+            )
+            .unwrap();
+        }
+
+        // 6. Unconsented machine sending transcript_record, blob, and hook_record with raw:
+        //    transcript_record + blob MUST be rejected; hook_record MUST have raw stripped.
+        let batch_denied = Request::builder()
+            .method("POST")
+            .uri("/v1/batches")
+            .header("authorization", "Bearer tok-optout")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "batch_id": "b-raw-check-1",
+                    "machine_id": "m_optout",
+                    "records": [
+                        { "type": "transcript_record", "data": { "org_id": "acme", "record_id": "tr-1", "raw": "secret transcript" } },
+                        { "type": "blob", "data": { "org_id": "acme", "sha256": "deadbeef", "raw": "secret blob" } },
+                        { "type": "hook_record", "data": { "org_id": "acme", "record_id": "hk-1", "raw": "strip-me" } }
+                    ]
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let (bcode1, bbody1) = read_json(app.clone().oneshot(batch_denied).await.unwrap()).await;
+        assert_eq!(bcode1, StatusCode::ACCEPTED);
+        assert_eq!(bbody1["accepted"], 1);
+        assert_eq!(bbody1["rejected"].as_array().unwrap().len(), 2);
+        {
+            let conn = st.db.lock().unwrap();
+            let raw_cnt: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM records WHERE record_type IN ('transcript_record', 'blob')",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(raw_cnt, 0);
+            let hk_body: String = conn
+                .query_row(
+                    "SELECT body FROM records WHERE record_type = 'hook_record' AND record_id = 'hk-1'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let hk_val: Value = serde_json::from_str(&hk_body).unwrap();
+            assert_eq!(hk_val["raw"], "");
+        }
+
+        // 7. Raw-consented machine sending transcript_record and blob succeeds
+        let batch_allowed = Request::builder()
+            .method("POST")
+            .uri("/v1/batches")
+            .header("authorization", "Bearer tok-raw")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "batch_id": "b-raw-check-2",
+                    "machine_id": "m_raw",
+                    "records": [
+                        { "type": "transcript_record", "data": { "org_id": "acme", "record_id": "tr-2", "raw": "ok transcript" } },
+                        { "type": "blob", "data": { "org_id": "acme", "sha256": "cafebabe", "raw": "ok blob" } }
+                    ]
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let (bcode2, bbody2) = read_json(app.clone().oneshot(batch_allowed).await.unwrap()).await;
+        assert_eq!(bcode2, StatusCode::ACCEPTED);
+        assert_eq!(bbody2["accepted"], 2);
+        assert_eq!(bbody2["rejected"].as_array().unwrap().len(), 0);
 
         let _ = fs::remove_dir_all(&tmp);
     }

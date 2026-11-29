@@ -634,7 +634,8 @@ pub fn drain_spool(conn: &Connection, state_dir: &Path, budget: Duration) -> Res
             let raw = match fs::read_to_string(&work) {
                 Ok(s) => s,
                 Err(_) => {
-                    let _ = fs::create_dir_all(&spool_dir);
+                    fs::create_dir_all(&spool_dir)
+                        .with_context(|| format!("creating spool dir {}", spool_dir.display()))?;
                     let qpath = spool_dir.join(format!(
                         "quarantine-{kind}-{}.bin",
                         SystemTime::now()
@@ -642,7 +643,13 @@ pub fn drain_spool(conn: &Connection, state_dir: &Path, budget: Duration) -> Res
                             .unwrap_or_default()
                             .as_millis()
                     ));
-                    let _ = fs::rename(&work, &qpath);
+                    fs::rename(&work, &qpath).with_context(|| {
+                        format!(
+                            "quarantining unreadable spool file {} -> {}",
+                            work.display(),
+                            qpath.display()
+                        )
+                    })?;
                     continue;
                 }
             };
@@ -696,21 +703,37 @@ pub fn drain_spool(conn: &Connection, state_dir: &Path, budget: Duration) -> Res
             }
 
             if !quarantined.is_empty() {
-                let _ = fs::create_dir_all(&spool_dir);
                 let qpath = spool_dir.join(format!("quarantine-{kind}"));
-                let mut opts = fs::OpenOptions::new();
-                opts.create(true).append(true);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::OpenOptionsExt;
-                    opts.mode(0o600);
-                }
-                if let Ok(mut f) = opts.open(&qpath) {
+                let q_res: Result<()> = (|| {
+                    fs::create_dir_all(&spool_dir)
+                        .with_context(|| format!("creating spool dir {}", spool_dir.display()))?;
+                    let mut opts = fs::OpenOptions::new();
+                    opts.create(true).append(true);
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::OpenOptionsExt;
+                        opts.mode(0o600);
+                    }
+                    let mut f = opts
+                        .open(&qpath)
+                        .with_context(|| format!("opening quarantine file {}", qpath.display()))?;
                     use std::io::Write as _;
                     for ql in &quarantined {
-                        let _ = f.write_all(ql.as_bytes());
-                        let _ = f.write_all(b"\n");
+                        f.write_all(ql.as_bytes())
+                            .with_context(|| format!("writing quarantine file {}", qpath.display()))?;
+                        f.write_all(b"\n")
+                            .with_context(|| format!("writing newline to quarantine file {}", qpath.display()))?;
                     }
+                    f.sync_all()
+                        .with_context(|| format!("syncing quarantine file {}", qpath.display()))?;
+                    Ok(())
+                })();
+                if let Err(err) = q_res {
+                    // Never unlink the working spool file if quarantine did not durably succeed.
+                    return Err(err.context(format!(
+                        "quarantine write failed; retaining working spool file {}",
+                        work.display()
+                    )));
                 }
             }
 
@@ -720,12 +743,15 @@ pub fn drain_spool(conn: &Connection, state_dir: &Path, budget: Duration) -> Res
                     retain.extend(lines[done..].iter().copied().filter(|l| !l.trim().is_empty()));
                 }
                 let rest = retain.join("\n") + "\n";
-                let _ = write_atomic_private(&work, rest.as_bytes());
+                write_atomic_private(&work, rest.as_bytes()).with_context(|| {
+                    format!("rewriting remaining spool lines to {}", work.display())
+                })?;
                 if stopped_early {
                     return Ok(count);
                 }
             } else {
-                let _ = fs::remove_file(&work);
+                fs::remove_file(&work)
+                    .with_context(|| format!("removing drained spool file {}", work.display()))?;
             }
         }
     }
@@ -1990,6 +2016,48 @@ mod tests {
 
         // Running again with no new events returns false
         assert!(!step_lua_fold(&conn, &spec, 2).unwrap());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn drain_spool_retains_working_spool_when_quarantine_fails() {
+        let dir = std::env::temp_dir().join(format!("of-listen-quar-{}", uuid::Uuid::now_v7()));
+        let spool = dir.join("spool");
+        fs::create_dir_all(&spool).unwrap();
+        let conn = open_store_safe(&dir.join("of.db")).unwrap();
+
+        // Block the quarantine target path by placing a directory at quarantine-events.jsonl
+        let qpath = spool.join("quarantine-events.jsonl");
+        fs::create_dir_all(&qpath).unwrap();
+
+        let bad_line = "{not valid json";
+        let good_line = r#"{"event_id":"ev-good-1","ts":"2026-11-28T18:00:00Z","name":"demo.ok","payload":{}}"#;
+        fs::write(spool.join("events.jsonl"), format!("{good_line}\n{bad_line}\n")).unwrap();
+
+        // First drain MUST return Err and retain the .draining.* spool file
+        let err = drain_spool(&conn, &dir, Duration::from_secs(5));
+        assert!(err.is_err(), "expected quarantine failure to propagate as Err");
+        let draining: Vec<PathBuf> = fs::read_dir(&spool)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .map(|n| n.to_string_lossy().starts_with("events.jsonl.draining."))
+                    .unwrap_or(false)
+            })
+            .collect();
+        assert_eq!(draining.len(), 1, "working spool file must be retained on quarantine failure");
+        let retained = fs::read_to_string(&draining[0]).unwrap();
+        assert!(retained.contains(bad_line));
+
+        // Remove the blocker directory; next drain succeeds, writes quarantine durably, and removes working spool
+        fs::remove_dir(&qpath).unwrap();
+        drain_spool(&conn, &dir, Duration::from_secs(5)).unwrap();
+        assert!(!draining[0].exists(), "working spool file should be removed after durable quarantine");
+        let qcontent = fs::read_to_string(&qpath).unwrap();
+        assert!(qcontent.contains(bad_line));
 
         let _ = fs::remove_dir_all(&dir);
     }

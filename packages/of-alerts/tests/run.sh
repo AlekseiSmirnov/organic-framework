@@ -468,6 +468,196 @@ assert proj_res["sla_breaches"][0]["age_s"] == 1000
 no_breach = call("lib.fold", "check_sla", [proj_res, 2500])
 assert len(no_breach) == 0, f"expected 0 breaches at t=2500, got {no_breach}"
 
+# 6. Security P1 regression: fallback owner NEVER inherits Tier 2 / runbook / allowed_actions;
+#    inactive fallback default_owner emits fallback_owner_inactive and forces tier=0 + escalate_to_ask=True.
+retired_t2_cfg = {
+    "default_owner": "acme_obs",
+    "default_tier": 1,
+    "active_positions": ["acme_obs"],
+    "rules": [
+        {
+            "id": "retired-k8s-t2",
+            "priority": 10,
+            "source": "alertmanager",
+            "labels": {"namespace": "storefront", "alertname": "CrashLoopBackOff"},
+            "owner": "acme_retired_k8s",
+            "tier": 2,
+            "runbook": "runbooks/k8s-rollout-restart.md",
+            "allowed_actions": ["rollout_restart_deployment"],
+            "verify_probe": "kubectl -n storefront get deploy checkout-api",
+            "max_auto_attempts": 2,
+        },
+    ],
+}
+rt_fb_t2 = call("lib.route", "route", [am_pod1, retired_t2_cfg])
+assert rt_fb_t2["owner"] == "acme_obs", f"expected fallback to acme_obs: {rt_fb_t2}"
+assert rt_fb_t2["tier"] == 1, f"Tier 2 must downgrade to Tier 1 on fallback: {rt_fb_t2}"
+assert rt_fb_t2["fallback_downgraded"] is True, f"expected fallback_downgraded=True: {rt_fb_t2}"
+assert rt_fb_t2["escalate_to_ask"] is False
+assert rt_fb_t2.get("runbook") is None, f"runbook must be cleared on fallback: {rt_fb_t2}"
+assert len(rt_fb_t2.get("allowed_actions") or []) == 0, f"allowed_actions must be cleared on fallback: {rt_fb_t2}"
+assert rt_fb_t2.get("verify_probe") is None, f"verify_probe must be cleared on fallback: {rt_fb_t2}"
+fb_codes = [w["code"] for w in rt_fb_t2["warnings"]]
+assert "retired_or_unknown_route_target" in fb_codes and "tier2_downgraded_on_fallback" in fb_codes, f"unexpected warnings: {fb_codes}"
+
+pol_fb_t2 = call("lib.policy", "evaluate", [am_pod1, rt_fb_t2, {}])
+assert pol_fb_t2["effective_tier"] == 1 and pol_fb_t2["allow_remediation"] is False and pol_fb_t2["downgraded"] is True
+
+inactive_fb_cfg = dict(retired_t2_cfg, active_positions=["acme_other_only"])
+rt_fb_inactive = call("lib.route", "route", [am_pod1, inactive_fb_cfg])
+assert rt_fb_inactive["owner"] == "acme_obs"
+assert rt_fb_inactive["tier"] == 0, f"inactive default_owner must force tier=0: {rt_fb_inactive}"
+assert rt_fb_inactive["escalate_to_ask"] is True, f"inactive default_owner must set escalate_to_ask=True: {rt_fb_inactive}"
+assert rt_fb_inactive["fallback_downgraded"] is True
+assert rt_fb_inactive.get("runbook") is None and len(rt_fb_inactive.get("allowed_actions") or []) == 0
+fb_inact_codes = [w["code"] for w in rt_fb_inactive["warnings"]]
+assert "fallback_owner_inactive" in fb_inact_codes, f"missing fallback_owner_inactive: {fb_inact_codes}"
+assert "tier2_downgraded_on_fallback" in fb_inact_codes
+
+pol_fb_inact = call("lib.policy", "evaluate", [am_pod1, rt_fb_inactive, {}])
+assert pol_fb_inact["effective_tier"] == 0 and pol_fb_inact["wakeup"] is False and pol_fb_inact["escalate_to_ask"] is True
+
+# 7. Replay P1 regressions: (a) flap suppression replay, (b) storm member replay,
+#    (c) re-notifying an already-acked open alert preserving ack + actions + SLA clock.
+
+# 7a. Flap suppression replay (dedup -> event stream -> fold.project)
+flap_st = {}
+flap_events = []
+flap_sig = call("lib.normalize", "normalize", ["alertmanager", {
+    "status": "firing",
+    "labels": {"alertname": "FlappyProbe", "namespace": "storefront", "pod": "edge-1-59684f744d-aaaaa"},
+}, {"timestamp": 10000}])
+flap_res = dict(flap_sig, status="resolved")
+
+def record_dedup(state, sig, ts, extra=None):
+    res = call("lib.dedup", "evaluate", [state, sig, {**dedup_opts, "now": ts}])
+    pl = {
+        "alert_id": res.get("alert_id"),
+        "fingerprint": res.get("fingerprint"),
+        "storm_id": res.get("storm_id"),
+        "storm_owner": res.get("storm_owner"),
+        "affected_fingerprints": res.get("affected_fingerprints"),
+        "flapping": res.get("flapping"),
+        "flap_count": res.get("flap_count"),
+        "decision": res.get("decision"),
+        "renotify": res.get("renotify"),
+        "count": res.get("count"),
+        "source": sig.get("source"),
+        "severity": sig.get("severity"),
+        "title": sig.get("title"),
+    }
+    if extra:
+        pl.update(extra)
+    if res.get("event"):
+        return res, {"name": res["event"], "ts": ts, "payload": pl}
+    return res, None
+
+fr1, fe1 = record_dedup(flap_st, flap_sig, 10000); flap_st = fr1["state"]; flap_events.append(fe1)
+fr2, fe2 = record_dedup(flap_st, flap_res, 10100); flap_st = fr2["state"]; flap_events.append(fe2)
+fr3, fe3 = record_dedup(flap_st, flap_sig, 10200); flap_st = fr3["state"]; flap_events.append(fe3)
+fr4, fe4 = record_dedup(flap_st, flap_res, 10300); flap_st = fr4["state"]; flap_events.append(fe4)
+fr5, fe5 = record_dedup(flap_st, flap_sig, 10400); flap_st = fr5["state"]; flap_events.append(fe5)
+assert fr5["decision"] == "flap_suppressed" and fr5["alert_id"] == fr3["alert_id"], (
+    f"flap suppression must reuse stable alert_id ({fr3['alert_id']}), got {fr5}"
+)
+fr6, fe6 = record_dedup(flap_st, flap_sig, 10450); flap_st = fr6["state"]; flap_events.append(fe6)
+assert fr6["decision"] == "dedup" and fr6["alert_id"] == fr3["alert_id"]
+
+flap_proj_mid = call("lib.fold", "project", [flap_events, {"now": 20000}])
+assert len(flap_proj_mid["open"]) == 1, f"expected 1 tracked open flapping alert, got {flap_proj_mid}"
+fl_open = flap_proj_mid["open"][0]
+assert fl_open["alert_id"] == fr3["alert_id"] and fl_open["flapping"] is True and fl_open["digest_only"] is True
+assert fl_open["count"] == 3 and fl_open["last_seen_at"] == 10450, f"unexpected flapping state: {fl_open}"
+assert len(flap_proj_mid["sla_breaches"]) == 0, "digest-only flapping alert must not trigger SLA breach"
+assert flap_proj_mid["stats"]["flap_suppressed"] == 2
+
+fr7, fe7 = record_dedup(flap_st, flap_res, 10500); flap_st = fr7["state"]; flap_events.append(fe7)
+flap_proj_end = call("lib.fold", "project", [flap_events, {"now": 20000}])
+assert len(flap_proj_end["open"]) == 0, f"expected flapping alert to resolve cleanly: {flap_proj_end['open']}"
+assert len(flap_proj_end["resolved"]) == 2
+
+# 7b. Storm member replay (dedup -> event stream -> fold.project)
+st_replay = {}
+storm_events = []
+storm_sigs = []
+for i in range(1, 7):
+    s_i = call("lib.normalize", "normalize", ["alertmanager", {
+        "status": "firing",
+        "labels": {"alertname": f"BurstAlert{i}", "namespace": "infra", "pod": f"node-{i}-59684f744d-aaaaa"},
+    }, {"timestamp": 30000 + i * 10}])
+    storm_sigs.append(s_i)
+    sr, sev = record_dedup(st_replay, s_i, 30000 + i * 10)
+    st_replay = sr["state"]
+    storm_events.append(sev)
+    if i == 5:
+        storm_open_res = sr
+    elif i == 6:
+        storm_mem_res = sr
+
+assert storm_open_res["decision"] == "storm" and storm_open_res["storm_new"] is True
+assert storm_open_res["alert_id"] == storm_open_res["storm_id"], f"storm alert_id should match storm_id: {storm_open_res}"
+assert storm_mem_res["decision"] == "storm" and storm_mem_res["storm_new"] is False
+assert storm_mem_res["alert_id"] == storm_open_res["storm_id"], (
+    f"storm member must reference existing storm_id ({storm_open_res['storm_id']}), got {storm_mem_res}"
+)
+
+storm_proj = call("lib.fold", "project", [storm_events, {"now": 30100}])
+assert len(storm_proj["storms"]) == 1
+st_rec = storm_proj["storms"][0]
+assert st_rec["storm_id"] == storm_open_res["storm_id"]
+assert st_rec["count"] == 6 and len(st_rec["fingerprints"]) == 6, f"all 6 storm fps must be tracked: {st_rec}"
+storm_alerts = [a for a in storm_proj["open"] if a["alert_id"] == storm_open_res["storm_id"]]
+assert len(storm_alerts) == 1 and storm_alerts[0]["count"] == 2, f"storm member dedup must attach to storm alert: {storm_alerts}"
+
+# Resolving only member 6 must keep the storm alert open (member 5 still firing)
+sr_res6, sev_res6 = record_dedup(st_replay, dict(storm_sigs[5], status="resolved"), 30200)
+st_replay = sr_res6["state"]
+storm_events.append(sev_res6)
+storm_proj_mid = call("lib.fold", "project", [storm_events, {"now": 30250}])
+assert any(a["alert_id"] == storm_open_res["storm_id"] for a in storm_proj_mid["open"]), (
+    "resolving one storm member must not prematurely close storm alert while member 5 is open"
+)
+
+# Resolving member 5 closes the shared storm alert
+sr_res5, sev_res5 = record_dedup(st_replay, dict(storm_sigs[4], status="resolved"), 30300)
+st_replay = sr_res5["state"]
+storm_events.append(sev_res5)
+storm_proj_after5 = call("lib.fold", "project", [storm_events, {"now": 30350}])
+assert not any(a["alert_id"] == storm_open_res["storm_id"] for a in storm_proj_after5["open"]), (
+    "storm alert should close once all its represented storm members resolve"
+)
+
+# 7c. Re-notifying an already-acked open alert preserves opened_at, acked_at, actions, sla_deadline,
+#     increments count, and updates last_seen_at; re-notifying an unacked alert preserves its SLA clock.
+renotify_events = [
+    {"name": "of.alert_opened", "ts": 40000, "payload": {"alert_id": "rn-acked", "fingerprint": "fp-rn-1", "title": "DB lag", "sla_unacked_s": 600}},
+    {"name": "of.alert_routed", "ts": 40001, "payload": {"alert_id": "rn-acked", "owner": "acme_data", "tier": 1, "sla_unacked_s": 600}},
+    {"name": "of.alert_action", "ts": 40120, "payload": {"alert_id": "rn-acked", "action": "triage", "actor": "acme_data", "note": "checked replica lag"}},
+    # Re-notification after coalesce window (e.g. +1000s)
+    {"name": "of.alert_opened", "ts": 41000, "payload": {"alert_id": "rn-acked", "fingerprint": "fp-rn-1", "renotify": True, "count": 2, "title": "DB lag"}},
+
+    # Second unacked alert re-notified before SLA check: must NOT reset opened_at / sla_deadline
+    {"name": "of.alert_opened", "ts": 40000, "payload": {"alert_id": "rn-unacked", "fingerprint": "fp-rn-2", "title": "Cache OOM", "sla_unacked_s": 600}},
+    {"name": "of.alert_opened", "ts": 40500, "payload": {"alert_id": "rn-unacked", "fingerprint": "fp-rn-2", "renotify": True, "count": 2, "title": "Cache OOM"}},
+]
+rn_proj = call("lib.fold", "project", [renotify_events, {"now": 40700}])
+rn_by_id = {a["alert_id"]: a for a in rn_proj["open"]}
+
+a_ack = rn_by_id["rn-acked"]
+assert a_ack["opened_at"] == 40000, f"opened_at wiped on renotify: {a_ack}"
+assert a_ack["acked"] is True and a_ack["acked_at"] == 40120, f"ack wiped on renotify: {a_ack}"
+assert len(a_ack["actions"]) == 1 and a_ack["actions"][0]["note"] == "checked replica lag", f"actions wiped: {a_ack}"
+assert a_ack["sla_deadline"] == 40600, f"sla_deadline wiped on renotify: {a_ack}"
+assert a_ack["count"] == 2 and a_ack["last_seen_at"] == 41000, f"count/last_seen_at not updated: {a_ack}"
+
+a_unack = rn_by_id["rn-unacked"]
+assert a_unack["opened_at"] == 40000 and a_unack["sla_deadline"] == 40600 and a_unack["last_seen_at"] == 40500
+assert a_unack["count"] == 2
+assert len(rn_proj["sla_breaches"]) == 1 and rn_proj["sla_breaches"][0]["alert_id"] == "rn-unacked", (
+    f"expected rn-unacked to breach original SLA clock (40600 < 40700) and rn-acked to stay acked: {rn_proj['sla_breaches']}"
+)
+assert rn_proj["stats"]["opened"] == 2, f"renotify must not double-count opened: {rn_proj['stats']}"
+
 print("ALL OF-ALERTS TESTS PASSED:", json.dumps({
     "events": len(ev_names),
     "stats": stats,

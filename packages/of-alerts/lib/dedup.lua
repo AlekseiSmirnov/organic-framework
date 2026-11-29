@@ -14,6 +14,7 @@ local function ensure_state(state)
   local st = type(state) == "table" and state or {}
   if type(st.open) ~= "table" then st.open = {} end
   if type(st.history) ~= "table" then st.history = {} end
+  if type(st.last_alert_id) ~= "table" then st.last_alert_id = {} end
   if type(st.seq) ~= "number" then st.seq = 0 end
   return st
 end
@@ -95,11 +96,13 @@ function M.evaluate(state, signal, opts)
   if sig.status == "resolved" then
     if existing then
       st.open[fp] = nil
+      st.last_alert_id[fp] = existing.alert_id
       append_history(st, fp, "resolve", now)
       return {
         decision    = "resolve",
         wakeup      = false,
         alert_id    = existing.alert_id,
+        storm_id    = existing.storm_id,
         fingerprint = fp,
         count       = existing.count or 1,
         flapping    = existing.flapping == true,
@@ -126,6 +129,7 @@ function M.evaluate(state, signal, opts)
         decision    = "dedup",
         wakeup      = false,
         alert_id    = existing.alert_id,
+        storm_id    = existing.storm_id,
         fingerprint = fp,
         count       = existing.count,
         flapping    = existing.flapping == true,
@@ -139,6 +143,7 @@ function M.evaluate(state, signal, opts)
       wakeup      = true,
       renotify    = true,
       alert_id    = existing.alert_id,
+      storm_id    = existing.storm_id,
       fingerprint = fp,
       count       = existing.count,
       flapping    = false,
@@ -151,7 +156,10 @@ function M.evaluate(state, signal, opts)
   local prev_opens, prev_resolves = count_window_transitions(st, fp, now, flap_window_s)
   local opens_now = prev_opens + 1
   if opens_now >= flap_threshold and prev_resolves >= (flap_threshold - 1) then
-    local alert_id = next_id(st, "alert")
+    -- Reuse the fingerprint's last stable alert_id rather than inventing an orphan alert_id
+    -- that would match nothing on `of.alert_deduped` replay.
+    local alert_id = st.last_alert_id[fp] or next_id(st, "alert")
+    st.last_alert_id[fp] = alert_id
     st.open[fp] = {
       alert_id    = alert_id,
       fingerprint = fp,
@@ -182,7 +190,6 @@ function M.evaluate(state, signal, opts)
   local recent_fps = sorted_recent_open_fps(st, now, storm_window_s)
   local recent_distinct = #recent_fps + 1 -- includes current new distinct fingerprint
   if recent_distinct >= storm_threshold then
-    local alert_id = next_id(st, "alert")
     local storm = st.active_storm
     local storm_new = false
 
@@ -193,8 +200,10 @@ function M.evaluate(state, signal, opts)
         fps_list[#fps_list + 1] = rfp
       end
       fps_list[#fps_list + 1] = fp
+      local sid = next_id(st, "storm")
       storm = {
-        storm_id     = next_id(st, "storm"),
+        storm_id     = sid,
+        alert_id     = sid,
         opened_at    = now,
         last_seen    = now,
         owner        = storm_owner,
@@ -215,6 +224,10 @@ function M.evaluate(state, signal, opts)
       storm.last_seen = now
     end
 
+    -- All storm members reference the storm's stable alert_id (= storm_id) so replay
+    -- attaches subsequent `of.alert_deduped` storm members to the tracked storm record.
+    local alert_id = storm.alert_id or storm.storm_id
+    st.last_alert_id[fp] = alert_id
     st.open[fp] = {
       alert_id    = alert_id,
       fingerprint = fp,
@@ -247,6 +260,7 @@ function M.evaluate(state, signal, opts)
 
   -- 5. Normal open
   local alert_id = next_id(st, "alert")
+  st.last_alert_id[fp] = alert_id
   st.open[fp] = {
     alert_id    = alert_id,
     fingerprint = fp,

@@ -32,10 +32,20 @@ case "$TARGET" in
 esac
 
 if [ "$VERSION" = "latest" ]; then
-  VERSION=$(curl -fsSL "https://api.github.com/repos/${REPO}/releases/latest" \
+  RELEASE_JSON=$(curl -fsSL "https://api.github.com/repos/${REPO}/releases/latest") || {
+    echo "install-v2: failed to query latest release metadata from ${REPO}" >&2
+    exit 1
+  }
+  VERSION=$(printf '%s\n' "$RELEASE_JSON" \
     | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
   if [ -z "$VERSION" ]; then
     echo "install-v2: could not resolve latest release tag from ${REPO}" >&2
+    exit 1
+  fi
+  EXPECTED_ASSET="of-v2-${VERSION}-${TARGET}.tar.gz"
+  if ! printf '%s\n' "$RELEASE_JSON" | grep -Fq "\"${EXPECTED_ASSET}\""; then
+    echo "install-v2: latest release '${VERSION}' of ${REPO} does not publish v2 asset '${EXPECTED_ASSET}'." >&2
+    echo "install-v2: pass an explicit v2 release tag (for example: OF_VERSION=v2.0.0) or inspect https://github.com/${REPO}/releases" >&2
     exit 1
   fi
 fi
@@ -51,20 +61,51 @@ BASE_URL="https://github.com/${REPO}/releases/download/${VERSION}"
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/of-v2-install.XXXXXX")
 STAGE="${DEST}/.install-stage.$$"
 PREV="${DEST}/.install-prev.$$"
+LINK_BACKUP="${BIN_DIR}/.install-links-prev.$$"
 SWAPPED=""
 MOVED_DIRS=""
+LINKED_NAMES=""
 
 cleanup() {
   rm -rf "$TMP" "$STAGE"
   if [ -n "$SWAPPED" ]; then
-    # Roll back moved/newly created directories if activation failed mid-swap.
-    for d in $MOVED_DIRS; do
-      rm -rf "${DEST:?}/${d}"
-      if [ -e "${PREV}/${d}" ] || [ -L "${PREV}/${d}" ]; then
-        mv "${PREV}/${d}" "${DEST}/${d}" 2>/dev/null || true
+    ROLLBACK_FAILED=0
+    # Roll back any modified symlinks in BIN_DIR first.
+    for name in $LINKED_NAMES; do
+      rm -f "${BIN_DIR:?}/${name}.tmp.$$" 2>/dev/null || true
+      if [ -e "${LINK_BACKUP}/${name}" ] || [ -L "${LINK_BACKUP}/${name}" ]; then
+        if ! mv -f "${LINK_BACKUP}/${name}" "${BIN_DIR}/${name}"; then
+          echo "install-v2: rollback failed to restore symlink ${BIN_DIR}/${name}" >&2
+          ROLLBACK_FAILED=1
+        fi
+      else
+        if ! rm -f "${BIN_DIR:?}/${name}"; then
+          echo "install-v2: rollback failed to remove new symlink ${BIN_DIR}/${name}" >&2
+          ROLLBACK_FAILED=1
+        fi
       fi
     done
-    rm -rf "$PREV"
+    # Roll back moved/newly created directories if activation failed mid-swap.
+    for d in $MOVED_DIRS; do
+      if [ -e "${DEST}/${d}" ] || [ -L "${DEST}/${d}" ]; then
+        if ! rm -rf "${DEST:?}/${d}"; then
+          echo "install-v2: rollback failed to remove staged ${DEST}/${d}" >&2
+          ROLLBACK_FAILED=1
+          continue
+        fi
+      fi
+      if [ -e "${PREV}/${d}" ] || [ -L "${PREV}/${d}" ]; then
+        if ! mv "${PREV}/${d}" "${DEST}/${d}"; then
+          echo "install-v2: rollback failed to restore ${DEST}/${d} from ${PREV}/${d}" >&2
+          ROLLBACK_FAILED=1
+        fi
+      fi
+    done
+    if [ "$ROLLBACK_FAILED" = "0" ]; then
+      rm -rf "$PREV" "$LINK_BACKUP"
+    else
+      echo "install-v2: rollback incomplete; preserving backups at ${PREV} and ${LINK_BACKUP}" >&2
+    fi
   fi
 }
 trap cleanup EXIT
@@ -73,8 +114,15 @@ trap 'exit 143' TERM
 trap 'exit 129' HUP
 
 echo "install-v2: downloading ${ARCHIVE} (${VERSION})..."
-curl -fsSL "${BASE_URL}/${ARCHIVE}" -o "${TMP}/${ARCHIVE}"
-curl -fsSL "${BASE_URL}/SHA256SUMS" -o "${TMP}/SHA256SUMS"
+if ! curl -fsSL "${BASE_URL}/${ARCHIVE}" -o "${TMP}/${ARCHIVE}"; then
+  echo "install-v2: failed to download '${ARCHIVE}' for release '${VERSION}' (${BASE_URL}/${ARCHIVE})." >&2
+  echo "install-v2: verify '${VERSION}' publishes v2 assets (for example: OF_VERSION=v2.0.0) at https://github.com/${REPO}/releases" >&2
+  exit 1
+fi
+if ! curl -fsSL "${BASE_URL}/SHA256SUMS" -o "${TMP}/SHA256SUMS"; then
+  echo "install-v2: failed to download SHA256SUMS for release '${VERSION}'." >&2
+  exit 1
+fi
 
 EXPECTED=$(awk -v f="$ARCHIVE" '$2 == f { print $1 }' "${TMP}/SHA256SUMS")
 if [ -z "$EXPECTED" ]; then
@@ -111,7 +159,7 @@ if [ ! -d "${EXTRACTED}/packages" ] || [ ! -d "${EXTRACTED}/docs" ]; then
 fi
 
 # Move existing directories aside (same-filesystem atomic rename), then move staged tree in.
-mkdir -p "$PREV"
+mkdir -p "$PREV" "$LINK_BACKUP"
 SWAPPED=1
 for d in bin packages docs; do
   if [ -e "${DEST}/${d}" ] || [ -L "${DEST}/${d}" ]; then
@@ -121,18 +169,26 @@ for d in bin packages docs; do
   mv "${EXTRACTED}/${d}" "${DEST}/${d}"
 done
 
-# Atomically replace symlinks via temp symlink + mv -f and verify executables resolve cleanly.
+# Back up existing BIN_DIR entry, atomically replace symlink via temp symlink + mv -f, and track for rollback.
 atomic_link() {
   src="$1"
-  dst="$2"
+  name="$2"
+  dst="${BIN_DIR}/${name}"
   tmp_link="${dst}.tmp.$$"
+  if [ -L "$dst" ]; then
+    old_target=$(readlink "$dst")
+    ln -s "$old_target" "${LINK_BACKUP}/${name}"
+  elif [ -e "$dst" ]; then
+    cp -p "$dst" "${LINK_BACKUP}/${name}"
+  fi
   rm -f "$tmp_link"
   ln -s "$src" "$tmp_link"
+  LINKED_NAMES="${LINKED_NAMES} ${name}"
   mv -f "$tmp_link" "$dst"
 }
-atomic_link "${DEST}/bin/of-rs"     "${BIN_DIR}/of-rs"
-atomic_link "${DEST}/bin/of-hook"   "${BIN_DIR}/of-hook-rs"
-atomic_link "${DEST}/bin/of-server" "${BIN_DIR}/of-server-rs"
+atomic_link "${DEST}/bin/of-rs"     "of-rs"
+atomic_link "${DEST}/bin/of-hook"   "of-hook-rs"
+atomic_link "${DEST}/bin/of-server" "of-server-rs"
 for link in "${BIN_DIR}/of-rs" "${BIN_DIR}/of-hook-rs" "${BIN_DIR}/of-server-rs"; do
   if [ ! -x "$link" ]; then
     echo "install-v2: symlink verification failed for ${link}" >&2
@@ -141,7 +197,7 @@ for link in "${BIN_DIR}/of-rs" "${BIN_DIR}/of-hook-rs" "${BIN_DIR}/of-server-rs"
 done
 
 SWAPPED=""
-rm -rf "$PREV"
+rm -rf "$PREV" "$LINK_BACKUP"
 
 echo "install-v2: installed ${VERSION} (${TARGET}) to ${DEST}"
 echo "install-v2: linked of-rs, of-hook-rs, of-server-rs into ${BIN_DIR}"

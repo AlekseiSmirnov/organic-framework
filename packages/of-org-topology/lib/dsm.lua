@@ -398,6 +398,22 @@ function M.optimize(input, settings)
     },
   }
 
+  -- Resolve hard context_ceiling filter (ratio <= 10.0 multiplies effective_context_tokens;
+  -- values > 10.0 are treated directly as a token ceiling; default 1.0 == effective_context_tokens).
+  local raw_ceiling = inp.context_ceiling
+  if raw_ceiling == nil then raw_ceiling = cfg.context_ceiling end
+  local max_ws_tokens = nil
+  if raw_ceiling ~= nil and raw_ceiling ~= false then
+    local cnum = tonumber(raw_ceiling)
+    if cnum and cnum > 0 then
+      if cnum <= 10.0 then
+        max_ws_tokens = cnum * cfg.effective_context_tokens
+      else
+        max_ws_tokens = cnum
+      end
+    end
+  end
+
   while #cur > min_k do
     local best_delta = nil
     local pick_i, pick_j, pick_merged, pick_st, pick_cw = nil, nil, nil, nil, 0.0
@@ -410,14 +426,18 @@ function M.optimize(input, settings)
         for _, id in ipairs(cur[i].atoms) do merged[#merged + 1] = id end
         for _, id in ipairs(cur[j].atoms) do merged[#merged + 1] = id end
         local st_m = eval_single_cluster(merged, amap, emap, high_doors, cfg)
-        local cw = cfg.lambda_comm * cross_edge_weight(cur[i].atoms, cur[j].atoms, emap)
-        local delta = (st_m.total - st_i.total - st_j.total) - cw
-        if best_delta == nil or delta < best_delta then
-          best_delta = delta
-          pick_i, pick_j = i, j
-          pick_merged = merged
-          pick_st = st_m
-          pick_cw = cw
+        -- Hard context_ceiling filter: never propose a merge whose combined hot working set
+        -- exceeds context_ceiling (default 1.0 * effective_context_tokens / B_eff).
+        if max_ws_tokens == nil or st_m.ws <= max_ws_tokens then
+          local cw = cfg.lambda_comm * cross_edge_weight(cur[i].atoms, cur[j].atoms, emap)
+          local delta = (st_m.total - st_i.total - st_j.total) - cw
+          if best_delta == nil or delta < best_delta then
+            best_delta = delta
+            pick_i, pick_j = i, j
+            pick_merged = merged
+            pick_st = st_m
+            pick_cw = cw
+          end
         end
       end
     end

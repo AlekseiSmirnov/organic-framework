@@ -64,6 +64,7 @@ M.INACTIVE_STATUSES = {
 M.DEFAULTS = {
   enforce                  = false,
   effective_context_tokens = 120000,
+  context_ceiling          = 1.0,
   seat_cost                = 10.0,
   dormant_seat_cost        = 14.0,
   lambda_context           = 90.0,

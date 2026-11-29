@@ -389,13 +389,50 @@ pub struct StatusArgs {
     pub from: Option<String>,
     pub note: Option<String>,
     pub answered: Vec<String>,
+    pub done_task: Option<String>,
+    pub reopen_task: Option<String>,
     pub org: Option<String>,
+}
+
+fn build_status_event_payload(
+    pos: &str,
+    state: &str,
+    on: Option<&str>,
+    note: Option<&str>,
+    done_task: Option<&str>,
+    reopen_task: Option<&str>,
+) -> Value {
+    let mut state_pl = json!({
+        "position": pos,
+        "state": state,
+        "waiting_on": on,
+        "reason": "",
+        "note": "",
+    });
+    if let Some(on_s) = on {
+        state_pl["on"] = Value::String(on_s.to_string());
+    }
+    if let Some(note_s) = note {
+        let (clean, _) = neutralize_mentions(note_s);
+        state_pl["note"] = Value::String(clean.clone());
+        state_pl["reason"] = Value::String(clean);
+    }
+    if let Some(tid) = done_task.filter(|s| !s.trim().is_empty()) {
+        state_pl["done_task"] = Value::String(tid.to_string());
+    }
+    if let Some(tid) = reopen_task.filter(|s| !s.trim().is_empty()) {
+        state_pl["reopen_task"] = Value::String(tid.to_string());
+    }
+    state_pl
 }
 
 pub async fn cmd_status(args: StatusArgs) -> Result<()> {
     let valid = ["working", "waiting", "idle", "done"];
     if !valid.contains(&args.state.as_str()) {
         bail!("invalid state {:?} (expected working|waiting|idle|done)", args.state);
+    }
+    if args.done_task.is_some() && args.reopen_task.is_some() {
+        bail!("--done-task and --reopen-task cannot be used together");
     }
     let config_dir = default_config_dir();
     let state_dir = default_state_dir();
@@ -405,10 +442,16 @@ pub async fn cmd_status(args: StatusArgs) -> Result<()> {
     let server_url = resolve_server_url(&org, &config_dir)?;
     let client = CoordHttpClient::new(server_url, config_dir, state_dir.clone(), machine_id.clone());
 
+    let need_ro = !args.answered.is_empty() || args.done_task.is_some() || args.reopen_task.is_some();
+    let conn = if need_ro {
+        open_ro_store(&state_dir)
+    } else {
+        None
+    };
+
     let mut events = Vec::new();
     let mut closed_n = 0usize;
     if !args.answered.is_empty() {
-        let conn = open_ro_store(&state_dir);
         for item in &args.answered {
             let ask_id = conn
                 .as_ref()
@@ -435,21 +478,25 @@ pub async fn cmd_status(args: StatusArgs) -> Result<()> {
         }
     }
 
-    let mut state_pl = json!({
-        "position": pos,
-        "state": args.state,
-        "waiting_on": args.on,
-        "reason": "",
-        "note": "",
+    let resolved_done = args.done_task.as_deref().map(|item| {
+        conn.as_ref()
+            .and_then(|c| resolve_ask_id(c, &org.name, item))
+            .unwrap_or_else(|| item.trim().to_string())
     });
-    if let Some(ref on) = args.on {
-        state_pl["on"] = Value::String(on.clone());
-    }
-    if let Some(ref note) = args.note {
-        let (clean, _) = neutralize_mentions(note);
-        state_pl["note"] = Value::String(clean.clone());
-        state_pl["reason"] = Value::String(clean);
-    }
+    let resolved_reopen = args.reopen_task.as_deref().map(|item| {
+        conn.as_ref()
+            .and_then(|c| resolve_ask_id(c, &org.name, item))
+            .unwrap_or_else(|| item.trim().to_string())
+    });
+
+    let state_pl = build_status_event_payload(
+        &pos,
+        &args.state,
+        args.on.as_deref(),
+        args.note.as_deref(),
+        resolved_done.as_deref(),
+        resolved_reopen.as_deref(),
+    );
     events.push(make_event(
         "of.state_declared",
         &org.name,
@@ -470,6 +517,12 @@ pub async fn cmd_status(args: StatusArgs) -> Result<()> {
 
     if closed_n > 0 {
         println!("{pos}: {closed_n} ask(s) closed as answered");
+    }
+    if let Some(ref raw_tid) = args.done_task {
+        println!("{pos}: task {raw_tid} done (checked)");
+    }
+    if let Some(ref raw_tid) = args.reopen_task {
+        println!("{pos}: task {raw_tid} reopened");
     }
     if args.state == "waiting" {
         if let Some(ref on) = args.on {
@@ -917,6 +970,99 @@ pub async fn cmd_inbox(args: InboxArgs) -> Result<()> {
 
 pub struct WhoArgs {
     pub org: Option<String>,
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+struct PresenceRow {
+    pane: String,
+    state: String,
+    machine_id: Option<String>,
+    person: Option<String>,
+    session_id: Option<String>,
+}
+
+fn build_who_rows(
+    org_name: &str,
+    positions_val: Option<&Value>,
+    panes: &HashMap<String, PresenceRow>,
+    declared: &HashMap<String, (String, String)>,
+) -> Vec<Value> {
+    let mut items: Vec<(String, &Value)> = Vec::new();
+    if let Some(Value::Array(arr)) = positions_val {
+        for v in arr {
+            if let Some(name) = v.get("name").and_then(|x| x.as_str()) {
+                items.push((name.to_string(), v));
+            }
+        }
+    } else if let Some(Value::Object(map)) = positions_val {
+        for (k, v) in map {
+            let name = v
+                .get("name")
+                .and_then(|x| x.as_str())
+                .unwrap_or(k)
+                .to_string();
+            items.push((name, v));
+        }
+    }
+    items.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut out = Vec::new();
+    for (name, v) in items {
+        let status = v
+            .get("status")
+            .and_then(|x| x.as_str())
+            .unwrap_or("active");
+        if status == "finished" {
+            continue;
+        }
+        let unit = v.get("unit").and_then(|x| x.as_str()).unwrap_or("");
+        let sys = v.get("system").and_then(|x| x.as_str()).unwrap_or("");
+        let summary = v.get("summary").and_then(|x| x.as_str()).unwrap_or("");
+        let mandate = v.get("mandate").and_then(|x| x.as_str()).unwrap_or("");
+        let holder = v.get("holder").cloned().unwrap_or(Value::Null);
+        let pres = panes.get(&name).cloned().unwrap_or_default();
+        let (dstate, won) = declared
+            .get(&name)
+            .cloned()
+            .unwrap_or_else(|| (pres.state.clone(), String::new()));
+        let state = if dstate.is_empty() {
+            if pres.state.is_empty() {
+                "offline".to_string()
+            } else {
+                pres.state.clone()
+            }
+        } else {
+            dstate
+        };
+        let session_id = pres
+            .session_id
+            .or_else(|| {
+                holder
+                    .get("session")
+                    .and_then(|x| x.as_str())
+                    .map(String::from)
+            });
+        out.push(json!({
+            "name": name,
+            "position": name,
+            "org": org_name,
+            "unit": unit,
+            "system": sys,
+            "state": state,
+            "waiting_on": won,
+            "status": status,
+            "summary": summary,
+            "mandate": mandate,
+            "pane": pres.pane,
+            "holder": holder,
+            "session_id": session_id,
+            "machine": pres.machine_id,
+            "person": pres.person,
+            "stale_session": false,
+        }));
+    }
+    out
 }
 
 pub async fn cmd_who(args: WhoArgs) -> Result<()> {
@@ -953,7 +1099,7 @@ pub async fn cmd_who(args: WhoArgs) -> Result<()> {
     }
 
     // Query live presence from coordination server
-    let mut panes: HashMap<String, (String, String)> = HashMap::new();
+    let mut panes: HashMap<String, PresenceRow> = HashMap::new();
     if let Ok(server_url) = resolve_server_url(&org, &config_dir) {
         let machine_id = load_machine_id(&state_dir);
         let client = CoordHttpClient::new(server_url, config_dir, state_dir.clone(), machine_id);
@@ -964,7 +1110,19 @@ pub async fn cmd_who(args: WhoArgs) -> Result<()> {
                     if let Some(pos) = h.get("position").and_then(|v| v.as_str()) {
                         let pane = h.get("pane").and_then(|v| v.as_str()).unwrap_or("").to_string();
                         let st = h.get("state").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                        panes.insert(pos.to_string(), (pane, st));
+                        let machine_id = h.get("machine_id").and_then(|v| v.as_str()).map(String::from);
+                        let person = h.get("person").and_then(|v| v.as_str()).map(String::from);
+                        let session_id = h.get("session_id").and_then(|v| v.as_str()).map(String::from);
+                        panes.insert(
+                            pos.to_string(),
+                            PresenceRow {
+                                pane,
+                                state: st,
+                                machine_id,
+                                person,
+                                session_id,
+                            },
+                        );
                     }
                 }
             }
@@ -992,58 +1150,39 @@ pub async fn cmd_who(args: WhoArgs) -> Result<()> {
         }
     }
 
+    let rows = build_who_rows(&org.name, positions_val, &panes, &declared);
+    if args.json {
+        outln(&serde_json::to_string_pretty(&rows)?);
+        return Ok(());
+    }
+
     outln(&format!(
         "{:<26} {:<14} {:<16} {:<9} {:<12} {:<9} {:<40} {}",
         "NAME", "UNIT", "SYSTEM", "STATE", "WAITING_ON", "STATUS", "SUMMARY", "PANE"
     ));
 
-    let mut items: Vec<(String, &Value)> = Vec::new();
-    if let Some(Value::Array(arr)) = positions_val {
-        for v in arr {
-            if let Some(name) = v.get("name").and_then(|x| x.as_str()) {
-                items.push((name.to_string(), v));
-            }
-        }
-    } else if let Some(Value::Object(map)) = positions_val {
-        for (k, v) in map {
-            let name = v
-                .get("name")
-                .and_then(|x| x.as_str())
-                .unwrap_or(k)
-                .to_string();
-            items.push((name, v));
-        }
-    }
-    items.sort_by(|a, b| a.0.cmp(&b.0));
-
-    for (name, v) in items {
-        let status = v
-            .get("status")
-            .and_then(|x| x.as_str())
-            .unwrap_or("active");
-        if status == "finished" {
-            continue;
-        }
-        let unit = v.get("unit").and_then(|x| x.as_str()).unwrap_or("");
-        let sys = v.get("system").and_then(|x| x.as_str()).unwrap_or("");
-        let summary: String = v
-            .get("summary")
-            .and_then(|x| x.as_str())
+    for r in rows {
+        let name = r["name"].as_str().unwrap_or("");
+        let unit = r["unit"].as_str().unwrap_or("");
+        let sys = r["system"].as_str().unwrap_or("");
+        let dstate = r["state"].as_str().unwrap_or("");
+        let disp_state = if dstate == "offline" && !declared.contains_key(name) && !panes.contains_key(name) {
+            ""
+        } else {
+            dstate
+        };
+        let won = r["waiting_on"].as_str().unwrap_or("");
+        let status = r["status"].as_str().unwrap_or("");
+        let summary: String = r["summary"]
+            .as_str()
             .unwrap_or("")
             .chars()
             .take(40)
             .collect();
-        let (pane, pstate) = panes
-            .get(&name)
-            .cloned()
-            .unwrap_or_else(|| (String::new(), String::new()));
-        let (dstate, won) = declared
-            .get(&name)
-            .cloned()
-            .unwrap_or_else(|| (pstate, String::new()));
+        let pane = r["pane"].as_str().unwrap_or("");
         outln(&format!(
             "{:<26} {:<14} {:<16} {:<9} {:<12} {:<9} {:<40} {}",
-            name, unit, sys, dstate, won, status, summary, pane
+            name, unit, sys, disp_state, won, status, summary, pane
         ));
     }
     Ok(())
@@ -1431,5 +1570,76 @@ mod tests {
         assert_eq!(waiting_inbox_count(&tmp, "acme", "dev"), 2);
         assert_eq!(waiting_inbox_count(&tmp, "acme", "qa"), 4);
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn status_payload_carries_done_task_and_reopen_task_fields() {
+        let done_pl = build_status_event_payload(
+            "acme_ops",
+            "working",
+            None,
+            Some("verified output"),
+            Some("ev-task-1"),
+            None,
+        );
+        assert_eq!(done_pl["position"], "acme_ops");
+        assert_eq!(done_pl["state"], "working");
+        assert_eq!(done_pl["done_task"], "ev-task-1");
+        assert!(done_pl.get("reopen_task").is_none());
+        assert_eq!(done_pl["note"], "verified output");
+
+        let reopen_pl = build_status_event_payload(
+            "acme_ops",
+            "working",
+            None,
+            Some("needs rerun"),
+            None,
+            Some("ev-task-2"),
+        );
+        assert_eq!(reopen_pl["reopen_task"], "ev-task-2");
+        assert!(reopen_pl.get("done_task").is_none());
+        assert_eq!(reopen_pl["note"], "needs rerun");
+    }
+
+    #[test]
+    fn build_who_rows_emits_structured_json_with_holder_and_presence() {
+        let positions = json!([
+            {
+                "name": "acme_ops",
+                "unit": "ops",
+                "system": "infra",
+                "status": "active",
+                "summary": "Runs cluster operations",
+                "holder": { "kind": "agent", "runtime": "worker", "session": "ses-1" }
+            },
+            {
+                "name": "acme_done",
+                "status": "finished"
+            }
+        ]);
+        let mut panes = HashMap::new();
+        panes.insert(
+            "acme_ops".to_string(),
+            PresenceRow {
+                pane: "pane-7".into(),
+                state: "idle".into(),
+                machine_id: Some("mach-1".into()),
+                person: Some("alice".into()),
+                session_id: Some("ses-1".into()),
+            },
+        );
+        let mut declared = HashMap::new();
+        declared.insert("acme_ops".to_string(), ("working".into(), "".into()));
+
+        let rows = build_who_rows("acme", Some(&positions), &panes, &declared);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["name"], "acme_ops");
+        assert_eq!(rows[0]["position"], "acme_ops");
+        assert_eq!(rows[0]["org"], "acme");
+        assert_eq!(rows[0]["state"], "working");
+        assert_eq!(rows[0]["pane"], "pane-7");
+        assert_eq!(rows[0]["session_id"], "ses-1");
+        assert_eq!(rows[0]["machine"], "mach-1");
+        assert_eq!(rows[0]["holder"]["runtime"], "worker");
     }
 }

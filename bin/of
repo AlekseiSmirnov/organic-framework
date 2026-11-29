@@ -3827,6 +3827,22 @@ def _show_ask(conn, a):
                 print(f"  {k}: {p[k]}")
 
 
+def _validate_reassign_target(positions, to_pos, org=None):
+    """Validate that `to_pos` exists and is active (not retired/parked/finished) in `org`'s registry
+    (or across loaded registries when org is None). Returns the matched active position dict or raises OfError."""
+    scoped = [p for p in positions if org in (p.get("_org"), p.get("_orgid"))] if org else list(positions)
+    matches = [p for p in scoped if p.get("name") == to_pos]
+    if not matches:
+        where = f" in organization {org!r}" if org else ""
+        raise OfError(f"cannot reassign ask(s) to unknown position {to_pos!r}{where}")
+    active = [p for p in matches if (p.get("status") or "active").strip().lower() == "active"]
+    if not active:
+        st = (matches[0].get("status") or "inactive").strip().lower()
+        where = f" in organization {org!r}" if org else ""
+        raise OfError(f"cannot reassign ask(s) to inactive position {to_pos!r}{where} (status: {st})")
+    return active[0]
+
+
 def cmd_asks(args):
     if args.action == "deny":
         try:
@@ -3999,6 +4015,7 @@ def cmd_asks(args):
         if not to_pos or (not args.id and not from_pos):
             raise OfError("usage: of asks reassign <ask id|ref> --to <position> [reason] "
                           "OR of asks reassign --from-position <old> --to <new> [reason]")
+        positions = _load_quiet()
         if from_pos:
             hits = [a for a in asks if a.get("position") == from_pos and a["state"] in ("open", "escalated")]
         else:
@@ -4007,19 +4024,52 @@ def cmd_asks(args):
                 or a.get("ref") == args.id or a.get("ref_plain") == args.id)]
             if len(hits) != 1:
                 raise OfError(f"{len(hits)} open asks match {args.id!r}")
+        plan = []
+        for a in hits:
+            row = conn.execute("SELECT position, session_id, org, ts FROM event WHERE event_id = ?",
+                               (a["event_id"],)).fetchone()
+            if row:
+                eff_from, _ = of_asks.effective_assignment(
+                    conn, a["event_id"], row[0], row[1], org=row[2] or a.get("org"), ts=row[3] or a.get("ts"))
+                card_org = a.get("org") or row[2]
+            else:
+                eff_from = a.get("position")
+                card_org = a.get("org") or of_events.ask_org(a["event_id"])
+            if from_pos and eff_from != from_pos:
+                continue
+            if not card_org:
+                card_org = getattr(args, "org", None)
+            if not card_org and eff_from:
+                owner_orgs = {p.get("_org") for p in positions if p.get("name") == eff_from and p.get("_org")}
+                if len(owner_orgs) == 1:
+                    card_org = next(iter(owner_orgs))
+            target = _validate_reassign_target(positions, to_pos, org=card_org)
+            plan.append((a, eff_from, card_org or target.get("_org")))
+        if not plan:
+            org_hint = getattr(args, "org", None)
+            if not org_hint and from_pos:
+                owner_orgs = {p.get("_org") for p in positions if p.get("name") == from_pos and p.get("_org")}
+                if len(owner_orgs) == 1:
+                    org_hint = next(iter(owner_orgs))
+            _validate_reassign_target(positions, to_pos, org=org_hint)
         reason = " ".join(args.reason) or f"reorg handover to {to_pos}"
         actor = (getattr(args, "by", None) or "").strip() or _asks_actor()
-        for a in hits:
-            of_events.emit("ask_reassigned", {
+        for a, eff_from, card_org in plan:
+            eid = of_events.emit("ask_reassigned", {
                 "ask_id": a["event_id"],
-                "from_position": a.get("position"),
+                "from_position": eff_from,
                 "to_position": to_pos,
                 "reason": reason,
                 "by": actor,
-            }, org=a.get("org"), position=to_pos)
-            print(f"reassigned: {a.get('ref') or a['event_id'][-8:]}  {a.get('position')} -> {to_pos}")
-        print(f"reassigned {len(hits)} ask(s) -> {to_pos}")
-        _reconcile_ask_tokens(_load_quiet())
+            }, org=card_org, position=to_pos)
+            if not eid:
+                raise OfError(
+                    f"failed to record ask_reassigned for {a.get('ref') or a['event_id'][-8:]}: "
+                    "event store and spool refused the write"
+                )
+            print(f"reassigned: {a.get('ref') or a['event_id'][-8:]}  {eff_from} -> {to_pos}")
+        print(f"reassigned {len(plan)} ask(s) -> {to_pos}")
+        _reconcile_ask_tokens(positions)
         return 0
     if args.action == "withdraw":
         import of_events

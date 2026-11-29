@@ -4522,3 +4522,13 @@ class FlowMeasureTest(unittest.TestCase):
         self.assertIn("gap: no of.work_record from GitHub", text)
         self.assertIn("(1 commits from git in the window", text)
         self.assertIn("gap: process time, %C&A", text)
+
+    def test_spend_note_labels_api_estimates_accurately(self):
+        api_note = of_studio._spend_note({"month": "2026-11", "computed_at": 1793534400, "complete": True,
+                                          "billing": {"mode": "api", "api_accounts": 1}})
+        self.assertIn("estimated API spend (from model price table)", api_note)
+        self.assertNotIn("billed API spend", api_note)
+        mixed_note = of_studio._spend_note({"month": "2026-11", "computed_at": 1793534400, "complete": True,
+                                            "billing": {"mode": "mixed", "api_accounts": 1, "subscription_accounts": 1}})
+        self.assertIn("estimated API spend (from model price table)", mixed_note)
+        self.assertNotIn("billed API spend", mixed_note)

@@ -58,8 +58,10 @@ def card_id(ask_id):
 
 def ask_details(conn, ask_id):
     """(payload of the ask event, session id, position, ts). A declared ask's payload is its newest version (of ask
-    --amend: of_asks.at_version), with `version` and `amended`."""
-    row = conn.execute("SELECT payload, session_id, position, ts, host_id FROM event WHERE event_id = ?",
+    --amend: of_asks.at_version), with `version` and `amended`. Position and session reflect any valid
+    of.ask_reassigned handover (of_asks.effective_assignment); when reassigned, session is cleared so callers
+    never deliver to a retired original asker's session."""
+    row = conn.execute("SELECT payload, session_id, position, ts, host_id, org FROM event WHERE event_id = ?",
                        (ask_id,)).fetchone()
     if not row:
         return {}, None, None, None
@@ -67,10 +69,12 @@ def ask_details(conn, ask_id):
         payload = json.loads(row[0]) if row[0] else {}
     except ValueError:
         payload = {}
+    session, orig_position, ts, host_id, org = row[1], row[2], row[3], row[4], row[5]
+    import of_asks
     if isinstance(payload, dict) and payload.get("detected_by") == "declared":
-        import of_asks
-        payload = of_asks.at_version(conn, ask_id, payload, row[3], row[2], row[4])
-    return payload, row[1], row[2], row[3]
+        payload = of_asks.at_version(conn, ask_id, payload, ts, orig_position, host_id)
+    position, session = of_asks.effective_assignment(conn, ask_id, orig_position, session, org=org, ts=ts)
+    return payload, session, position, ts
 
 
 def options(payload):
@@ -777,7 +781,11 @@ def recipients(conn, ids, first_position=None, first_session=None):
     for aid in ids:
         payload, session, position, _ = ask_details(conn, aid)
         if aid == ids[0]:
-            position, session = first_position or position, first_session or session
+            if not position:
+                position = first_position
+            # Only inherit first_session when it belongs to the resolved effective position, never a retired asker's.
+            if not session and first_position and first_position == position:
+                session = first_session
         src = payload.get("escalated_from")
         if not src:
             add(position, session, aid)
@@ -1056,7 +1064,7 @@ def pending(conn, asks, positions, now=None, min_age=REDELIVER_MIN_AGE_S, only=N
     by_org = {}
     for x in positions:
         by_org.setdefault(x.get("_org"), {})[x["name"]] = x
-    for eid, ts, asker, payload, host, org in conn.execute(
+    for eid, ts, orig_asker, payload, host, org in conn.execute(
             "SELECT event_id, ts, position, payload, host_id, org FROM event "
             "WHERE name IN ('of.agent_question', 'of.permission_request') AND ts >= ? "
             "AND json_extract(payload, '$.to') IS NOT NULL AND json_extract(payload, '$.to') != 'founder' "
@@ -1067,6 +1075,7 @@ def pending(conn, asks, positions, now=None, min_age=REDELIVER_MIN_AGE_S, only=N
             p = json.loads(payload or "{}")
         except ValueError:
             continue
+        asker, _ = of_asks.effective_assignment(conn, eid, orig_asker, org=org, ts=ts)
         to = of_asks.bare_to(p.get("to"), org)  # `--to <org>:<position>` was stored verbatim before 2026-11-15
         if not asker or to == asker or inbox_only(p) or to in of_asks.OWNER_ADDRESSES:
             continue  # `owner`, like `founder`, is the person's queue, never a position (of_studio, msg 01a1e13d-1487)
@@ -1092,7 +1101,7 @@ def pending(conn, asks, positions, now=None, min_age=REDELIVER_MIN_AGE_S, only=N
             text = routed_frame(asker, units.get(asker), eid, permissions[eid], [], bool(p.get("blocking")),
                                 permission=True)
         else:
-            p = of_asks.at_version(conn, eid, p, ts, asker, host)  # typed late: its newest version (of ask --amend)
+            p = of_asks.at_version(conn, eid, p, ts, orig_asker, host)  # typed late: its newest version (of ask --amend)
             text = routed_frame(asker, units.get(asker), eid, full_question(p, ""), options(p), bool(p.get("blocking")))
         out.append({"key": f"routed:{eid}:{to}", "position": to, "marks": [routed_mark(eid)], "since": ts,
                     "text": text + _late(ts, now, f"{asker} asked"), "sender": asker, "channel": None})
