@@ -18,7 +18,7 @@ OF v2 does **not** require a flag-day rewrite or closing your running sessions:
 | Layer | OF v1 | OF v2 |
 |---|---|---|
 | Organization structure | `registry/positions.yaml` | `config/organization.lua` (evaluated inside Bench's closed Lua sandbox; `positions.yaml` kept in sync during transition) |
-| Packages & rules | Python modules in `bin/` | 15 pure-Lua Bench packages (`of-standard`) cryptographically sealed in `Benchfile.lock` |
+| Packages & rules | Python modules in `bin/` | 16 pure-Lua Bench packages (`of-standard`, `of-views`, `of-studio`, ...) cryptographically sealed in `Benchfile.lock` |
 | Guard (`PreToolUse`) | Python `of_guard.py` | Compiled Rust `of-hook-rs` + `of-supervisor` (`hook.sock`), evaluating org `security/rules.lua` fail-closed |
 | External credentials & tools | Ad-hoc scripts, env vars, or harness-local tokens | Declarative `config/access.lua` + generic zero-secret `of-supervisor` Doors ([`doors.md`](doors.md)) |
 | Agent guidance | Long prose in `AGENTS.md` | Progressive-disclosure Bench package `skills/*/SKILL.md` synced to Claude Code / Codex / AGY |
@@ -29,11 +29,13 @@ OF v2 does **not** require a flag-day rewrite or closing your running sessions:
 
 Keep v1 untouched at its existing path (for example `~/organic-framework`). Install v2 side-by-side (for example under `~/of-v2/`):
 
-**Quick install (prebuilt release tarball with SHA-256 verification):**
+**Quick install (prebuilt release tarball with SHA-256 verification — installs `of-rs`, `of-hook`, `of-server`, and all 16 Bench packages to `~/of-v2/`):**
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/organic-framework/organic-framework/main/scripts/install-v2.sh | sh
 ```
+
+> **Note:** For a standalone v2 host (Step 9 `of-rs init`), `install-v2.sh` is everything you need. Only if you are running a **side-by-side v1/v2 transition** using the optional Python `of-switch` / `of_org_lua.py` helpers in steps 1.2–1.3 below, also clone the repository into `~/of-v2/organic-framework/`.
 
 Or install manually from a build host / release tarball:
 
@@ -41,7 +43,7 @@ Or install manually from a build host / release tarball:
    - Build `of-host-rs` (`cargo build --release --workspace`) on a **remote build host or CI** (never run heavy `cargo` builds on a laptop), or unpack a release tarball for your OS/architecture. Note that Cargo outputs `target/release/of-hook` (symlinked as `~/.local/bin/of-hook-rs` below).
    - Verify the **Rust Purity Audit** on any custom build (must return `0` matches — Rust carries zero org, package, tool, or harness names):
      ```bash
-     grep -rnE "of-access|of-guard|of-asks|of-adapters|of-standard|kubectl|grafana|github|claude|codex|herdr" of-host-rs/crates/
+     grep -rnEi "of-access|of-guard|of-asks|of-adapters|of-standard|kubectl|grafana|github|claude|codex|herdr" of-host-rs/crates/
      ```
    - Link the binaries:
      ```bash
@@ -50,7 +52,7 @@ Or install manually from a build host / release tarball:
      ln -sfn ~/of-v2/bin/of-hook   ~/.local/bin/of-hook-rs
      ln -sfn ~/of-v2/bin/of-server ~/.local/bin/of-server-rs
      ```
-2. **Install the 15 pure-Lua Bench packages** into `~/of-v2/packages/` (including `of-standard`, `of-access`, `of-guard`, `of-hooks`, `of-asks`, `of-adapters`, `of-organizational-structure`, `of-onboarding`, etc.), the v2 `organic-framework` checkout into `~/of-v2/organic-framework/`, and Python Bench into `~/.local/share/bench` (required by `of_org_lua.py` for zero-drift YAML→Lua round-trip verification):
+2. **Install the 16 pure-Lua Bench packages** into `~/of-v2/packages/` (including `of-standard`, `of-access`, `of-guard`, `of-hooks`, `of-asks`, `of-adapters`, `of-organizational-structure`, `of-onboarding`, `of-views`, `of-studio`, etc.), and if using the optional v1/v2 side-by-side switcher, place the repository at `~/of-v2/organic-framework/` and Python Bench at `~/.local/share/bench`:
    ```bash
    mkdir -p ~/.local/share
    ln -sfn ~/of-v2/bench ~/.local/share/bench
@@ -98,7 +100,7 @@ python3 ~/of-v2/organic-framework/bin/of_org_lua.py "$ORG_DIR" --apply
       "$ORG_DIR/app/objects/"
    ```
 3. **`security/rules.lua`** at `$ORG_DIR/security/rules.lua`:
-   - Start from `~/of-v2/packages/of-guard/generators/rules/security/rules.lua` (if present) or the template below, and declare your organization's `deny_read`, `deny_write`, `deny_commands`, and per-position CLI `allowed_positions` allowlists.
+   - Start from `~/of-v2/packages/of-guard/generators/rules/security/rules.lua` (if present) or the template below, and declare your organization's `deny_read`, `deny_write`, `command_rules`, and per-position CLI `allowed_positions` allowlists.
    - Always protect your contour's secret roots, harness auth stores, and door token directories:
      ```lua
      return {
@@ -115,7 +117,7 @@ python3 ~/of-v2/organic-framework/bin/of_org_lua.py "$ORG_DIR" --apply
          "~/.config/of/orgs.yaml",
          "~/.config/of/server.yaml",
        },
-       deny_commands = {
+       command_rules = {
          -- Add org-specific CLI allowlists (e.g. kubectl, helm) and dangerous command rules
        },
      }
@@ -285,7 +287,7 @@ Do **not** call the migration done until all 8 checks pass:
      <<< '{"tool_name":"Bash","tool_input":{"command":"git status"},"cwd":"'"$ORG_DIR"'"}'
    ```
 5. **Real-sandbox Door checks (not just host shell!):** Inside an ephemeral sandboxed session of each owning position, run one real read-only call through every declared Door (`kubectl`, `gh`, `of-rs door exec`, MCP door) AND confirm an unauthorized position or denied tool is refused (`401` / `-32001` / `of-hook deny`).
-6. **Coordination loop:** Verify `of send --from <posA> --to <posB> --fyi "v2 smoke"` → `of inbox --mine` → `of inbox --mine --take all` → `of status idle` succeeds with zero `--from` inside a live session (`CLAUDE_CODE_SESSION_ID` or `CODEX_THREAD_ID`).
+6. **Coordination loop:** Verify `of send --from <posA> <posB> --fyi "v2 smoke"` → `of inbox --mine` → `of inbox --mine --take all` → `of status idle` succeeds with zero `--from` inside a live session (`CLAUDE_CODE_SESSION_ID` or `CODEX_THREAD_ID`).
 7. **SQLite audit trail:** Confirm `sqlite3 ~/.local/state/of/stores/<org>.db "SELECT kind, count(*) FROM events GROUP BY kind;"` shows `of.door_*` events.
 8. **Skill discovery:** Confirm your harness lists `of-add-integration`, `of-use-doors`, `of-add-guard-rule`, and `of-architecture-check` in its available skills.
 
@@ -337,12 +339,13 @@ of-rs services install \
   --include-coord \
   --use-lua-asks
 
-# Apply atomically (backs up any existing unit/wrapper to *.pre-v2-bak) and reload systemd:
+# Apply atomically (backs up any existing unit/wrapper to *.pre-v2-bak; pass --legacy-of-bin if keeping a v1 checkout) and reload systemd:
 of-rs services install \
   --project ~/acme/org \
   --org acme \
   --terminal-bin /usr/bin/herdr \
   --views-dir ~/of-v2/packages/of-views \
+  --legacy-of-bin ~/organic-framework/bin/of \
   --include-coord \
   --use-lua-asks \
   --apply --reload
@@ -378,7 +381,7 @@ Once `of-rs` is installed, day-1 bootstrap and day-2 session lifecycle require z
   ```
 - **Enroll a second machine against an existing coordination server (generates `0600` Ed25519 key + `ship.yaml` + live auth check):**
   ```bash
-  of-rs enroll --server https://coord.example.com --org acme
+  of-rs enroll --server https://coord.example.com --org acme --invite <invite-code>
   ```
 - **Spawn or carry a position across seats/runtimes (updates `config/organization.lua`, writes `0600` harness profile, keeps legacy `registry/positions.yaml` synced if present, and re-locks `Benchfile.lock` atomically):**
   ```bash

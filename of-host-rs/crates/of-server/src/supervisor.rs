@@ -198,7 +198,12 @@ pub fn bind_private_unix_socket(sock_path: &PathBuf) -> Result<UnixListener> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+            let sticky = std::fs::metadata(parent)
+                .map(|m| (m.permissions().mode() & 0o1000) != 0)
+                .unwrap_or(false);
+            if !sticky {
+                std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+            }
         }
     }
     if let Ok(meta) = std::fs::symlink_metadata(sock_path) {
@@ -211,12 +216,21 @@ pub fn bind_private_unix_socket(sock_path: &PathBuf) -> Result<UnixListener> {
                     sock_path.display()
                 );
             }
-            // Probe whether another live daemon already owns this Unix socket.
-            if std::os::unix::net::UnixStream::connect(sock_path).is_ok() {
-                anyhow::bail!(
+            // Only unlink a provably stale socket (ConnectionRefused/NotFound); refuse on live or EAGAIN/EACCES.
+            match std::os::unix::net::UnixStream::connect(sock_path) {
+                Ok(_) => anyhow::bail!(
                     "refusing to replace live Unix socket {}; another daemon is already listening",
                     sock_path.display()
-                );
+                ),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
+                    ) => {}
+                Err(e) => anyhow::bail!(
+                    "refusing to unlink Unix socket {} after inconclusive connect probe: {e}",
+                    sock_path.display()
+                ),
             }
         }
         std::fs::remove_file(sock_path)?;
@@ -299,10 +313,30 @@ pub async fn run_org_supervisor(
                                 let harness = req.get("harness").and_then(|v| v.as_str()).unwrap_or("").to_string();
                                 let payload = req.get("payload").cloned().unwrap_or(Value::Null);
                                 let proj = st_conn.project.clone();
-                                // Never accept client-supplied grants: eval_hook loads trusted registry/grants.yaml!
-                                tokio::task::spawn_blocking(move || eval_hook(&proj, &ev, &harness, payload))
-                                    .await
-                                    .unwrap_or_else(|e| json!({ "decision": "deny", "by": "hook_bus", "rule": "runtime_error", "reason": e.to_string() }))
+                                let req_proj = req
+                                    .get("project")
+                                    .and_then(|v| v.as_str())
+                                    .map(|s| s.trim())
+                                    .filter(|s| !s.is_empty())
+                                    .map(PathBuf::from);
+                                let mismatch = req_proj.as_ref().is_some_and(|rp| {
+                                    let a = std::fs::canonicalize(rp).unwrap_or_else(|_| rp.clone());
+                                    let b = std::fs::canonicalize(&proj).unwrap_or_else(|_| proj.clone());
+                                    a != b
+                                });
+                                if mismatch {
+                                    json!({
+                                        "decision": "deny",
+                                        "by": "hook_bus",
+                                        "rule": "project_mismatch",
+                                        "reason": "hook.sock belongs to a different organization project",
+                                    })
+                                } else {
+                                    // Never accept client-supplied grants: eval_hook loads trusted registry/grants.yaml!
+                                    tokio::task::spawn_blocking(move || eval_hook(&proj, &ev, &harness, payload))
+                                        .await
+                                        .unwrap_or_else(|e| json!({ "decision": "deny", "by": "hook_bus", "rule": "runtime_error", "reason": e.to_string() }))
+                                }
                             }
                         };
 

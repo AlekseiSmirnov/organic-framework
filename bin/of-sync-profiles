@@ -112,10 +112,9 @@ def resolve_access_via_lua(project: str, lock: dict, positions: list[str], state
 def infer_org_name(project: str, org_cfg: dict, explicit_org: str | None) -> str:
     if explicit_org:
         return explicit_org
-    if isinstance(org_cfg.get("org"), str) and org_cfg["org"].strip():
-        return org_cfg["org"].strip()
-    if isinstance(org_cfg.get("name"), str) and org_cfg["name"].strip():
-        return org_cfg["name"].strip()
+    for key in ("organization", "org", "name"):
+        if isinstance(org_cfg.get(key), str) and org_cfg[key].strip():
+            return org_cfg[key].strip()
     parent = os.path.basename(os.path.dirname(os.path.abspath(project)))
     base = os.path.basename(os.path.abspath(project))
     return parent if base == "org" and parent else base
@@ -251,7 +250,7 @@ def render_codex_profile(
         if url:
             lines.extend([
                 '',
-                f'[mcp_servers.{mcp_name}]',
+                f'[mcp_servers.{json.dumps(mcp_name)}]',
                 f'url = {json.dumps(url)}',
             ])
 

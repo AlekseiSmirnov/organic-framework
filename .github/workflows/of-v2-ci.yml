@@ -39,7 +39,7 @@ jobs:
 
       - name: Rust Purity Audit (zero org, package, tool, or harness names in Rust crates)
         run: |
-          if grep -rnE --exclude-dir=target "of-access|of-guard|of-asks|of-adapters|of-standard|kubectl|grafana|github|claude|codex|herdr" of-host-rs/crates/; then
+          if grep -rnEi --exclude-dir=target "of-access|of-guard|of-asks|of-adapters|of-standard|kubectl|grafana|github|claude|codex|herdr" of-host-rs/crates/; then
             echo "ERROR: Rust Purity Audit failed — domain/harness/tool names must live in pure-Lua packages, not Rust." >&2
             exit 1
           fi
@@ -54,11 +54,11 @@ jobs:
 
       - name: Run Rust workspace tests
         working-directory: of-host-rs
-        run: cargo test --workspace
+        run: cargo test --locked --workspace
 
       - name: Build release binaries
         working-directory: of-host-rs
-        run: cargo build --release --workspace
+        run: cargo build --locked --release --workspace
 
       - name: Verify installer script syntax
         run: sh -n scripts/install-v2.sh
@@ -72,7 +72,19 @@ jobs:
           BIN="$PWD/of-host-rs/target/release/of-rs"
           PKGS="$PWD/packages"
           TMPHOME=$(mktemp -d)
-          trap 'kill "${SUP_PID:-}" 2>/dev/null || true; rm -rf "$TMPHOME"' EXIT
+          cleanup() {
+            rc=$?
+            if [ -n "${SUP_PID:-}" ]; then
+              kill "$SUP_PID" 2>/dev/null || true
+              wait "$SUP_PID" 2>/dev/null || true
+            fi
+            if [ "$rc" -ne 0 ] && [ -f "$TMPHOME/sup.log" ]; then
+              echo "--- of-supervisor log ---" >&2
+              cat "$TMPHOME/sup.log" >&2 || true
+            fi
+            rm -rf "$TMPHOME"
+          }
+          trap cleanup EXIT
           export HOME="$TMPHOME"
           export XDG_CONFIG_HOME="$TMPHOME/.config"
           export XDG_STATE_HOME="$TMPHOME/.local/state"
@@ -82,6 +94,9 @@ jobs:
           ORG="$TMPHOME/acme-org"
           "$BIN" init --project "$ORG" --org acme --packages-dir "$PKGS" --apply
           test "$("$BIN" bench check --project "$ORG")" = "ok"
+          # Verify generated config/access.lua has real top-level `doors` table (not double-wrapped)
+          grep -Fq "doors = {" "$ORG/config/access.lua"
+          ! grep -Fq '["config/access.lua"]' "$ORG/config/access.lua"
 
           "$BIN" services install \
             --project "$ORG" \
@@ -106,10 +121,11 @@ jobs:
             if curl -sf "http://127.0.0.1:$PORT/health" >/dev/null 2>&1; then break; fi
             sleep 0.25
           done
-          curl -sf "http://127.0.0.1:$PORT/health" | grep -q '"ok":true'
+          HEALTH=$(curl -sf "http://127.0.0.1:$PORT/health")
+          grep -Fq '"ok":true' <<<"$HEALTH"
           UNAUTH=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/ui")
           test "$UNAUTH" = "401"
           TOK=$(cat "$HOME/.local/state/of/tokens/acme.token")
-          AUTH_BODY=$(curl -sf "http://127.0.0.1:$PORT/ui?token=$TOK")
-          echo "$AUTH_BODY" | grep -q "Organic Framework"
+          AUTH_BODY=$(curl -sf -H "Authorization: Bearer $TOK" "http://127.0.0.1:$PORT/ui")
+          grep -Fq "Organic Framework" <<<"$AUTH_BODY"
           echo "CLEAN STRANGER CI SMOKE: 100% PASS"

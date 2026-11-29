@@ -986,9 +986,20 @@ NEW_SINCE_LISTING = "new since your last listing: shown here, not taken"
 
 
 def _sandbox_state_dir():
+    import stat
     import tempfile
     d = os.path.join(tempfile.gettempdir(), f"of-state-{os.getuid()}")
+    if os.path.lexists(d):
+        st = os.lstat(d)
+        if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode) or st.st_uid != os.getuid():
+            raise PermissionError(f"refusing unsafe sandbox state dir {d}")
+        if (st.st_mode & 0o077) != 0:
+            os.chmod(d, 0o700)
+        return d
     os.makedirs(d, mode=0o700, exist_ok=True)
+    st = os.lstat(d)
+    if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode) or st.st_uid != os.getuid():
+        raise PermissionError(f"refusing unsafe sandbox state dir {d}")
     return d
 
 
@@ -997,9 +1008,8 @@ def _shown_path():
 
 
 def _shown_fallback_path():
-    import tempfile
     try:
-        return os.path.join(tempfile.gettempdir(), f"of-state-{os.getuid()}", "relay-shown.json")
+        return os.path.join(_sandbox_state_dir(), "relay-shown.json")
     except OSError:
         return None
 
@@ -1009,9 +1019,8 @@ def _taken_path():
 
 
 def _taken_fallback_path():
-    import tempfile
     try:
-        return os.path.join(tempfile.gettempdir(), f"of-state-{os.getuid()}", "relay-taken.jsonl")
+        return os.path.join(_sandbox_state_dir(), "relay-taken.jsonl")
     except OSError:
         return None
 

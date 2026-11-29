@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
 <title>Organic Framework Studio</title>
 <style>
   :root { color-scheme: dark; --bg:#0d1117; --card:#161b22; --bd:#30363d; --fg:#e6edf3; --muted:#8b949e; --acc:#58a6ff; --ok:#3fb950; --warn:#d29922; --err:#f85149; }
@@ -75,9 +76,15 @@
 <div class="toast" id="toast"></div>
 <script>
 const params = new URLSearchParams(location.search);
-const tok = params.get("token") || "";
+let tok = params.get("token") || "";
+if (tok) {
+  try { sessionStorage.setItem("of_studio_tok", tok); } catch (_) {}
+  try { history.replaceState(null, "", location.pathname); } catch (_) {}
+} else {
+  try { tok = sessionStorage.getItem("of_studio_tok") || ""; } catch (_) {}
+}
 const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;"}[c]));
-const apiUrl = p => p + (tok ? (p.includes("?") ? "&" : "?") + "token=" + encodeURIComponent(tok) : "");
+const authHeaders = (extra = {}) => tok ? Object.assign({ "Authorization": "Bearer " + tok }, extra) : extra;
 
 function toast(msg, isErr) {
   const el = document.getElementById("toast");
@@ -88,19 +95,19 @@ function toast(msg, isErr) {
   window._tt = setTimeout(() => { el.style.display = "none"; }, 4000);
 }
 
-async function submitAnswer(ref, answer) {
+async function submitAnswer(askId, ref, answer) {
   if (!answer || !answer.trim()) return;
-  const r = await fetch(apiUrl("/api/asks/answer"), {
+  const r = await fetch("/api/asks/answer", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ ref, answer: answer.trim() })
+    headers: authHeaders({ "Content-Type": "application/json" }),
+    body: JSON.stringify({ ask_id: askId || undefined, ref, answer: answer.trim() })
   });
   const d = await r.json().catch(() => ({}));
   if (!r.ok || !d.ok) {
     toast("Answer failed: " + (d.error || r.status), true);
     return;
   }
-  toast("Answered " + ref + " (" + answer.trim().slice(0, 40) + ")");
+  toast("Answered " + (ref || askId) + " (" + answer.trim().slice(0, 40) + ")");
   setTimeout(refresh, 800);
 }
 
@@ -109,9 +116,9 @@ document.getElementById("send-form").addEventListener("submit", async (e) => {
   const to = document.getElementById("send-to").value;
   const textEl = document.getElementById("send-text");
   const fyi = document.getElementById("send-fyi").checked;
-  const r = await fetch(apiUrl("/api/send"), {
+  const r = await fetch("/api/send", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: authHeaders({ "Content-Type": "application/json" }),
     body: JSON.stringify({ to, text: textEl.value, fyi })
   });
   const d = await r.json().catch(() => ({}));
@@ -125,7 +132,7 @@ document.getElementById("send-form").addEventListener("submit", async (e) => {
 
 let populatedSelect = false;
 async function refresh() {
-  const r = await fetch(apiUrl("/api/overview"));
+  const r = await fetch("/api/overview", { headers: authHeaders() });
   if (!r.ok) { document.getElementById("stamp").textContent = "HTTP " + r.status; return; }
   const d = await r.json();
   document.getElementById("org").textContent = d.org || "";
@@ -151,7 +158,7 @@ async function refresh() {
       const opts = Array.isArray(a.options) ? a.options : [];
       const optBtns = opts.map((o, i) => {
         const label = typeof o === "string" ? o : (o.label || JSON.stringify(o));
-        return `<button type="button" data-ref="${esc(a.ref)}" data-ans="${esc(label)}" class="ans-btn">${i+1}) ${esc(label)}</button>`;
+        return `<button type="button" data-id="${esc(a.event_id)}" data-ref="${esc(a.ref)}" data-ans="${esc(label)}" class="ans-btn">${i+1}) ${esc(label)}</button>`;
       }).join(" ");
       return `<tr>
         <td><code>${esc(a.ref)}</code></td>
@@ -163,15 +170,15 @@ async function refresh() {
           <div class="row">${optBtns}</div>
           <div class="row">
             <input type="text" id="ans-in-${idx}" placeholder="Custom answer…" style="flex:1; min-width:200px;">
-            <button type="button" class="primary custom-ans-btn" data-ref="${esc(a.ref)}" data-idx="${idx}">Answer</button>
+            <button type="button" class="primary custom-ans-btn" data-id="${esc(a.event_id)}" data-ref="${esc(a.ref)}" data-idx="${idx}">Answer</button>
           </div>
         </td>
       </tr>`;
     }).join("");
-    asksBody.querySelectorAll(".ans-btn").forEach(b => b.addEventListener("click", () => submitAnswer(b.dataset.ref, b.dataset.ans)));
+    asksBody.querySelectorAll(".ans-btn").forEach(b => b.addEventListener("click", () => submitAnswer(b.dataset.id, b.dataset.ref, b.dataset.ans)));
     asksBody.querySelectorAll(".custom-ans-btn").forEach(b => b.addEventListener("click", () => {
       const val = document.getElementById("ans-in-" + b.dataset.idx)?.value || "";
-      submitAnswer(b.dataset.ref, val);
+      submitAnswer(b.dataset.id, b.dataset.ref, val);
     }));
   }
 

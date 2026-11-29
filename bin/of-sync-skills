@@ -23,10 +23,15 @@ DEFAULT_TARGETS = {
 def parse_skill_name(skill_md: str) -> str:
     with open(skill_md, "r", encoding="utf-8") as fh:
         text = fh.read(4096)
-    m = re.search(r"^name:\s*([A-Za-z0-9._-]+)\s*$", text, re.MULTILINE)
-    if m:
-        return m.group(1)
-    return os.path.basename(os.path.dirname(skill_md))
+    fm = re.match(r"\A---\s*\r?\n(.*?)\r?\n---(?:\r?\n|\Z)", text, re.DOTALL)
+    if fm:
+        m = re.search(r"^name:\s*([A-Za-z0-9][A-Za-z0-9._-]{0,63})\s*$", fm.group(1), re.MULTILINE)
+        if m and m.group(1) not in (".", ".."):
+            return m.group(1)
+    fallback = os.path.basename(os.path.dirname(skill_md))
+    if not fallback or fallback in (".", "..") or os.sep in fallback:
+        raise ValueError(f"invalid skill name derived from {skill_md}")
+    return fallback
 
 
 def discover_skills(packages_dir: str, project_dir: str | None = None) -> list[tuple[str, str]]:
@@ -41,9 +46,10 @@ def discover_skills(packages_dir: str, project_dir: str | None = None) -> list[t
                 allowed_pkgs = set(pkgs.keys())
 
     found: list[tuple[str, str]] = []
-    pattern = os.path.join(os.path.expanduser(packages_dir), "*", "skills", "*", "SKILL.md")
+    root = os.path.expanduser(packages_dir)
+    pattern = os.path.join(glob.escape(root), "*", "skills", "*", "SKILL.md")
     for md in sorted(glob.glob(pattern)):
-        parts = os.path.relpath(md, os.path.expanduser(packages_dir)).split(os.sep)
+        parts = os.path.relpath(md, root).split(os.sep)
         pkg_name = parts[0]
         if allowed_pkgs is not None and pkg_name not in allowed_pkgs:
             continue

@@ -243,7 +243,7 @@ fn collect_asks(state_dir: &Path, org: &str) -> Value {
         return json!({ "open": [], "groups": [] });
     };
     let mut open = Vec::new();
-    let mut org_ask_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut org_ask_pos: HashMap<String, String> = HashMap::new();
     if let Ok(mut stmt) = conn.prepare(
         "SELECT event_id, ts, COALESCE(org,''), COALESCE(position,''), COALESCE(kind,''), \
          COALESCE(state,''), COALESCE(to_,''), COALESCE(text,''), \
@@ -254,15 +254,17 @@ fn collect_asks(state_dir: &Path, org: &str) -> Value {
     ) {
         if let Ok(iter) = stmt.query_map(rusqlite::params![org], |r| {
             let eid: String = r.get(0)?;
+            let pos: String = r.get(3)?;
             let opts_s: String = r.get(9)?;
             let opts: Value = serde_json::from_str(&opts_s).unwrap_or_else(|_| json!([]));
             Ok((
                 eid.clone(),
+                pos.clone(),
                 json!({
                     "event_id": eid,
                     "ts": r.get::<_, String>(1)?,
                     "org": r.get::<_, String>(2)?,
-                    "position": r.get::<_, String>(3)?,
+                    "position": pos,
                     "kind": r.get::<_, String>(4)?,
                     "state": r.get::<_, String>(5)?,
                     "to": r.get::<_, String>(6)?,
@@ -272,28 +274,32 @@ fn collect_asks(state_dir: &Path, org: &str) -> Value {
                 }),
             ))
         }) {
-            for (eid, card) in iter.flatten() {
-                org_ask_ids.insert(eid);
+            for (eid, pos, card) in iter.flatten() {
+                org_ask_pos.insert(eid, pos);
                 open.push(card);
             }
         }
     }
     let mut groups = Vec::new();
-    if !org_ask_ids.is_empty() {
+    if !org_ask_pos.is_empty() {
         if let Ok(mut stmt) = conn.prepare(
             "SELECT n, since, kind, text, who, ask_ids FROM view_ask_groups ORDER BY n LIMIT 100",
         ) {
             if let Ok(iter) = stmt.query_map([], |r| {
-                let who_s: String = r.get(4)?;
                 let ids_s: String = r.get(5)?;
                 let ids_val = serde_json::from_str::<Value>(&ids_s).unwrap_or_else(|_| json!([]));
-                let scoped_ids: Vec<Value> = ids_val
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter(|id| id.as_str().map(|s| org_ask_ids.contains(s)).unwrap_or(false))
-                    .cloned()
-                    .collect();
+                let mut scoped_ids: Vec<Value> = Vec::new();
+                let mut scoped_who: Vec<String> = Vec::new();
+                for id in ids_val.as_array().into_iter().flatten() {
+                    if let Some(s) = id.as_str() {
+                        if let Some(pos) = org_ask_pos.get(s) {
+                            scoped_ids.push(id.clone());
+                            if !pos.is_empty() && !scoped_who.contains(pos) {
+                                scoped_who.push(pos.clone());
+                            }
+                        }
+                    }
+                }
                 if scoped_ids.is_empty() {
                     return Ok(None);
                 }
@@ -302,7 +308,7 @@ fn collect_asks(state_dir: &Path, org: &str) -> Value {
                     "since": r.get::<_, String>(1)?,
                     "kind": r.get::<_, String>(2)?,
                     "text": r.get::<_, String>(3)?,
-                    "who": serde_json::from_str::<Value>(&who_s).unwrap_or_else(|_| json!([])),
+                    "who": scoped_who,
                     "ask_ids": scoped_ids,
                 })))
             }) {
@@ -360,9 +366,9 @@ fn collect_who(project: &Path, org: &str, state_dir: &Path) -> Value {
         if let Ok(mut stmt) = conn.prepare(
             "SELECT position, COALESCE(json_extract(payload, '$.state'),''), \
              COALESCE(json_extract(payload, '$.waiting_on'), json_extract(payload, '$.on'), '') \
-             FROM event WHERE name = 'of.state_declared' AND position IS NOT NULL ORDER BY rowid ASC",
+             FROM event WHERE name = 'of.state_declared' AND position IS NOT NULL AND COALESCE(org,'') = ?1 ORDER BY rowid ASC",
         ) {
-            if let Ok(iter) = stmt.query_map([], |r| {
+            if let Ok(iter) = stmt.query_map(rusqlite::params![org], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
@@ -610,7 +616,8 @@ pub async fn api_asks_answer(
         .filter(|s| !s.is_empty())
         .unwrap_or("founder")
         .to_string();
-    match crate::cli_ops::answer_card_via_coord(&st.org, &target, &answer, &by).await {
+    let sd = state_dir_of(&st);
+    match crate::cli_ops::answer_card_via_coord(&st.org, &sd, &target, &answer, &by).await {
         Ok(eid) => (
             StatusCode::OK,
             Json(json!({ "ok": true, "event_id": eid, "target": target })),
@@ -646,7 +653,8 @@ pub async fn api_send(
         .filter(|s| !s.is_empty())
         .unwrap_or("founder")
         .to_string();
-    match crate::cli_ops::send_msg_via_coord(&st.org, &from, &to, &text, req.fyi).await {
+    let sd = state_dir_of(&st);
+    match crate::cli_ops::send_msg_via_coord(&st.org, &sd, &from, &to, &text, req.fyi).await {
         Ok(msg_id) => (
             StatusCode::OK,
             Json(json!({ "ok": true, "msg_id": msg_id, "to": to })),

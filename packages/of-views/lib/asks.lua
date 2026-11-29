@@ -208,8 +208,16 @@ function M.project_and_group(events)
     elseif name == "of.ask_amended" then
       local a = pl.ask_id and by_id[pl.ask_id] or nil
       if a and a.state == "open" and not a.claimed_at then
-        local new_v = tonumber(pl.version) or ((a.version or 1) + 1)
-        if new_v > (a.version or 1) then
+        local same_author = (not a.position or not r.position or a.position == r.position)
+        local same_host = (not a.host_id or not r.host_id or a.host_id == r.host_id or r.host_id == "of-server")
+        local raw_v = pl.version
+        local new_v = nil
+        if raw_v == nil then
+          new_v = (a.version or 1) + 1
+        elseif type(raw_v) == "number" and math.floor(raw_v) == raw_v then
+          new_v = raw_v
+        end
+        if same_author and same_host and new_v and new_v > (a.version or 1) then
           if type(pl.text) == "string" then a.text = pl.text end
           if type(pl.options) == "table" then a.options = pl.options end
           if pl.blocking ~= nil and not a.task then a.blocking = pl.blocking == true end
@@ -221,7 +229,9 @@ function M.project_and_group(events)
     elseif name == "of.agent_question_judged" then
       local a = pl.ask_id and by_id[pl.ask_id] or nil
       if a and a.state == "candidate" then
-        if pl.is_question == true or pl.verdict == "question" or pl.open == true then
+        if pl.is_question == true or pl.open == true
+          or pl.verdict == "owner_question" or pl.verdict == "question"
+          or pl.filed_as == "owner_question" then
           a.state = "open"
           if a.session_id then open_by_session[a.session_id] = a end
         else
@@ -242,14 +252,18 @@ function M.project_and_group(events)
         if a and not older_version(ans_ver, a) then
           if a.task and a.state == "open" and st ~= "not_a_question" then
             -- Task cards remain open as claimed until the asker verifies completion (done_task)
-            a.claimed_at = r.ts
-            a.claim = tostring(pl.answer or "done"):sub(1, 200)
+            local by = tostring(pl.by or r.position or "")
+            local is_recipient = (by == "" or by == "founder" or by == "owner" or by == a.to or by == a.position)
+            if is_recipient then
+              a.claimed_at = r.ts
+              a.claim = tostring(pl.answer or "done"):sub(1, 200)
+            end
           else
             close_ask(a, st, r.event_id, r.ts, name)
           end
         end
       end
-    elseif name == "of.decision_accepted" and pl.kind == "answer" then
+    elseif name == "of.decision_accepted" and pl.kind == "answer" and r.host_id == "of-server" then
       local aid, stream_ver = parse_stream(pl.stream)
       local a = aid and by_id[aid] or nil
       if a and not older_version(stream_ver or tonumber(pl.version), a) then
@@ -262,16 +276,22 @@ function M.project_and_group(events)
         end
       end
     elseif name == "of.state_declared" and (pl.done_task or pl.reopen_task) then
-      local tid = tostring(pl.done_task or pl.reopen_task or "")
-      for _, a in ipairs(asks) do
-        if a.task and a.state == "open" and (a.event_id == tid or a.ref == tid or a.ref_plain == tid or a.event_id:sub(-#tid) == tid) then
-          if pl.done_task then
-            close_ask(a, "answered", r.event_id, r.ts, name)
-          else
-            a.claimed_at = nil
-            a.claim = nil
-            a.reopened = tostring(pl.note or ""):sub(1, 300)
-            a.reopened_at = r.ts
+      local is_done = (type(pl.done_task) == "string" and pl.done_task ~= "")
+      local raw_tid = is_done and pl.done_task or pl.reopen_task
+      if type(raw_tid) == "string" and raw_tid ~= "" then
+        local tid = raw_tid
+        for _, a in ipairs(asks) do
+          local same_asker = (not a.position or not r.position or a.position == r.position)
+          if a.task and a.state == "open" and same_asker
+            and (a.event_id == tid or a.ref == tid or a.ref_plain == tid or (#tid >= 8 and a.event_id:sub(-#tid) == tid)) then
+            if is_done then
+              close_ask(a, "done", r.event_id, r.ts, name)
+            else
+              a.claimed_at = nil
+              a.claim = nil
+              a.reopened = tostring(pl.note or ""):sub(1, 300)
+              a.reopened_at = r.ts
+            end
           end
         end
       end

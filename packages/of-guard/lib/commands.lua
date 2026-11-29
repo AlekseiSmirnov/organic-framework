@@ -9,14 +9,16 @@ local SECRET_VAR_PARTS = {
   APIKEY = true, PRIVATE_KEY = true, ACCESS_KEY = true, CREDENTIAL = true, AUTH = true,
 }
 
-local WRAPPERS = { command = true, env = true, exec = true, nohup = true, nice = true, sudo = true, time = true }
+local WRAPPERS = { command = true, env = true, exec = true, nohup = true, nice = true, sudo = true, time = true, timeout = true }
 local SHELLS   = { sh = true, bash = true, zsh = true, dash = true }
 local SSH_SKIP_VAL = { ["-i"] = true, ["-p"] = true, ["-l"] = true, ["-F"] = true, ["-c"] = true, ["-b"] = true }
 local KUBE_SKIP_VAL = {
   ["-n"] = true, ["--namespace"] = true, ["--context"] = true, ["--kubeconfig"] = true,
   ["--cluster"] = true, ["--server"] = true, ["-s"] = true, ["--token"] = true,
-  ["--as"] = true, ["--user"] = true, ["-f"] = true, ["-l"] = true, ["-o"] = true,
-  ["--request-timeout"] = true,
+  ["--as"] = true, ["--as-group"] = true, ["--user"] = true, ["-f"] = true, ["-l"] = true,
+  ["-o"] = true, ["--request-timeout"] = true, ["-v"] = true, ["--v"] = true,
+  ["--certificate-authority"] = true, ["--client-certificate"] = true, ["--client-key"] = true,
+  ["--cache-dir"] = true, ["--username"] = true, ["--password"] = true,
 }
 
 local function split_segments(cmd)
@@ -25,11 +27,53 @@ local function split_segments(cmd)
   while i <= n do
     local c = cmd:sub(i, i)
     if quote then
-      cur[#cur + 1] = c
-      if c == "\\" and quote == '"' and i < n then
+      if quote == '"' and c == "\\" and i < n then
+        cur[#cur + 1] = c
         i = i + 1; cur[#cur + 1] = cmd:sub(i, i)
-      elseif c == quote then
-        quote = nil
+      elseif quote == '"' and c == "$" and cmd:sub(i + 1, i + 1) == "(" then
+        -- Extract nested `$(...)` command substitution inside double quotes and evaluate recursively.
+        local start_i = i + 2
+        local pdepth, j, inner_q = 1, start_i, nil
+        while j <= n and pdepth > 0 do
+          local cj = cmd:sub(j, j)
+          if inner_q then
+            if inner_q == '"' and cj == "\\" and j < n then
+              j = j + 1
+            elseif cj == inner_q then
+              inner_q = nil
+            end
+          elseif cj == "'" or cj == '"' then
+            inner_q = cj
+          elseif cj == "(" then
+            pdepth = pdepth + 1
+          elseif cj == ")" then
+            pdepth = pdepth - 1
+          end
+          j = j + 1
+        end
+        local inner = cmd:sub(start_i, pdepth == 0 and (j - 2) or n)
+        for _, sub in ipairs(split_segments(inner)) do
+          segs[#segs + 1] = sub
+        end
+        i = j - 1
+      elseif quote == '"' and c == "`" then
+        local j = i + 1
+        while j <= n do
+          local cj = cmd:sub(j, j)
+          if cj == "\\" and j < n then j = j + 2
+          elseif cj == "`" then break
+          else j = j + 1 end
+        end
+        local inner = cmd:sub(i + 1, j - 1)
+        for _, sub in ipairs(split_segments(inner)) do
+          segs[#segs + 1] = sub
+        end
+        i = j
+      else
+        cur[#cur + 1] = c
+        if c == quote then
+          quote = nil
+        end
       end
     elseif c == "'" or c == '"' then
       quote = c; cur[#cur + 1] = c
@@ -54,7 +98,19 @@ local function split_segments(cmd)
 end
 
 local function tokenize(seg)
-  local toks, cur, quote = {}, {}, nil
+  local toks, write_targets, cur, quote = {}, {}, {}, nil
+  local expect_write = false
+  local function flush()
+    if #cur > 0 then
+      local tok = table.concat(cur)
+      cur = {}
+      toks[#toks + 1] = tok
+      if expect_write then
+        write_targets[#write_targets + 1] = tok
+        expect_write = false
+      end
+    end
+  end
   local i, n = 1, #seg
   while i <= n do
     local c = seg:sub(i, i)
@@ -71,17 +127,31 @@ local function tokenize(seg)
     elseif c == "\\" and i < n then
       i = i + 1; cur[#cur + 1] = seg:sub(i, i)
     elseif c == "<" or c == ">" then
-      if #cur > 0 then toks[#toks + 1] = table.concat(cur); cur = {} end
-      if seg:sub(i + 1, i + 1) == c then i = i + 1 end
+      -- Handle fd prefixes like `1>`, `2>`, `&>`
+      if c == ">" and #cur == 1 and (cur[1] == "1" or cur[1] == "2" or cur[1] == "&") then
+        cur = {}
+      else
+        flush()
+      end
+      if c == ">" then
+        expect_write = true
+        local nxt = seg:sub(i + 1, i + 1)
+        if nxt == ">" or nxt == "|" or nxt == "&" then
+          i = i + 1
+          if nxt == "&" then expect_write = false end -- e.g., 2>&1
+        end
+      else
+        if seg:sub(i + 1, i + 1) == "<" then i = i + 1 end
+      end
     elseif c:match("%s") then
-      if #cur > 0 then toks[#toks + 1] = table.concat(cur); cur = {} end
+      flush()
     else
       cur[#cur + 1] = c
     end
     i = i + 1
   end
-  if #cur > 0 then toks[#toks + 1] = table.concat(cur) end
-  return toks
+  flush()
+  return toks, write_targets
 end
 
 local function strip_env_and_wrappers(toks)
@@ -99,9 +169,16 @@ local function strip_env_and_wrappers(toks)
         while idx <= #toks and toks[idx]:sub(1, 1) == "-" do
           local fl = toks[idx]
           idx = idx + 1
-          if (base == "env" and fl == "-u") or (base == "sudo" and (fl == "-u" or fl == "-g")) then
+          if fl == "--" then break end
+          if (base == "env" and (fl == "-u" or fl == "-C" or fl == "-S"))
+             or (base == "nice" and fl == "-n")
+             or (base == "timeout" and (fl == "-s" or fl == "-k" or fl == "--signal" or fl == "--kill-after"))
+             or (base == "sudo" and (fl == "-u" or fl == "-g" or fl == "-C" or fl == "-h" or fl == "-p")) then
             idx = idx + 1
           end
+        end
+        if base == "timeout" and idx <= #toks and toks[idx]:match("^%d") then
+          idx = idx + 1
         end
       else
         break
@@ -124,9 +201,13 @@ local function effective_args(base, rest, cwd, home)
     if a == "-C" and rest[j + 1] then
       eff_cwd = paths.normalize_path(rest[j + 1], eff_cwd, home)
       j = j + 2
+    elseif a:sub(1, 2) == "-C" and #a > 2 then
+      eff_cwd = paths.normalize_path(a:sub(3), eff_cwd, home)
+      j = j + 1
     elseif a == "-c" or a == "--git-dir" or a == "--work-tree" then
       j = j + 2
-    elseif a == "--no-pager" or a == "-p" or a == "--paginate" or a == "--bare"
+    elseif (a:sub(1, 2) == "-c" and #a > 2)
+        or a == "--no-pager" or a == "-p" or a == "--paginate" or a == "--bare"
         or a:sub(1, 10) == "--git-dir=" or a:sub(1, 12) == "--work-tree=" then
       j = j + 1
     else
@@ -302,14 +383,27 @@ local function check_grants(head, rest, grants, position, now_iso)
               end
             end
             skip_next = true
+          elseif tok:sub(1, 2) == "-o" and #tok > 2 then
+            local opt_v = tok:sub(3)
+            if opt_v:lower():find("proxycommand", 1, true) then
+              for word in opt_v:gmatch("%S+") do
+                local res = match_ssh_host(word, g.scope.ssh.hosts, g)
+                if res then return res end
+              end
+            end
           elseif tok:sub(1, 2) == "-J" and #tok > 2 then
             local res = match_ssh_host(tok:sub(3), g.scope.ssh.hosts, g)
             if res then return res end
-          elseif tok == "-J" or tok == "-L" or tok == "-R" then
+          elseif (tok:sub(1, 2) == "-L" or tok:sub(1, 2) == "-R" or tok:sub(1, 2) == "-W") and #tok > 2 then
+            local spec = tok:sub(3)
+            local fwd = spec:match("^[^:]*:([^:%s]+):%d+$") or spec:match("^([^:%s]+):%d+$")
+            local res = match_ssh_host(fwd or spec, g.scope.ssh.hosts, g)
+            if res then return res end
+          elseif tok == "-J" or tok == "-L" or tok == "-R" or tok == "-W" then
             skip_next = false
           elseif tok:sub(1, 1) ~= "-" then
-            -- Also check host inside `-L 8080:host:80`
-            local fwd = tok:match("^%d+:([^:%s]+):%d+$")
+            -- Also check host inside `-L 8080:host:80` or `-W host:22`
+            local fwd = tok:match("^[^:]*:([^:%s]+):%d+$") or tok:match("^([^:%s]+):%d+$")
             local res = match_ssh_host(fwd or tok, g.scope.ssh.hosts, g)
             if res then return res end
           end
@@ -336,16 +430,64 @@ local function check_grants(head, rest, grants, position, now_iso)
 end
 
 local function check_inner(cmd, rules, grants, ctx, depth)
-  if type(cmd) ~= "string" or cmd == "" or depth > 3 then return nil end
+  if type(cmd) ~= "string" or cmd == "" then return nil end
+  if depth > 3 then
+    return {
+      decision = "deny",
+      rule = "depth_limit",
+      reason = "nested shell command exceeds maximum inspection depth",
+    }
+  end
   local home = (ctx and ctx.home) or ""
   local cwd = (ctx and ctx.cwd) or ""
   local position = (ctx and ctx.position) or ""
   local now_iso = (ctx and ctx.now_iso) or ""
-  local cmd_rules = (rules and rules.command_rules) or {}
+  local cmd_rules = {}
+  for _, r in ipairs((rules and rules.command_rules) or {}) do cmd_rules[#cmd_rules + 1] = r end
+  for _, r in ipairs((rules and rules.deny_commands) or {}) do cmd_rules[#cmd_rules + 1] = r end
 
   for _, seg in ipairs(split_segments(cmd)) do
-    local toks = tokenize(seg)
+    local toks, write_targets = tokenize(seg)
     local env, rest = strip_env_and_wrappers(toks)
+
+    -- Check env-prefix assignment values against deny_read (e.g. KUBECONFIG=~/.kube/admin.yaml)
+    for _, v in pairs(env) do
+      if type(v) == "string" and v ~= "" then
+        local norm = paths.normalize_path(v, cwd, home)
+        local hit = paths.match_any(norm, rules and rules.deny_read, home)
+        if hit then
+          return {
+            decision = "deny",
+            rule = "G5",
+            reason = "command environment references protected path (" .. hit .. ")",
+          }
+        end
+      end
+    end
+
+    -- Check shell write-redirection targets (`>`, `>>`, `>|`) against deny_write and deny_read
+    for _, wt in ipairs(write_targets) do
+      if type(wt) == "string" and wt ~= "" then
+        local norm = paths.normalize_path(wt, cwd, home)
+        local whit = paths.match_any(norm, rules and rules.deny_write, home)
+        if whit then
+          return {
+            decision = "deny",
+            rule = "deny_write",
+            reason = "shell redirection writes to protected path (" .. whit .. ")",
+          }
+        end
+        local rhit = paths.match_any(norm, rules and rules.deny_read, home)
+        if rhit then
+          return {
+            decision = "deny",
+            rule = "G5",
+            reason = "shell redirection references protected path (" .. rhit .. ")",
+          }
+        end
+      end
+    end
+
     local head = rest[1]
     if head then
       local base = head:match("([^/]+)$") or head

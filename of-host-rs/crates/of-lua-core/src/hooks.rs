@@ -10,7 +10,7 @@ use crate::{
     collect_verified_lib_sources, eval_call, file_digest, find_command, grants::load_active_grants,
     read_lock, read_regular_string, safe_join_rel, verify_entry_settings_and_configs, FILE_MAX,
 };
-use anyhow::Result;
+use anyhow::{bail, Result};
 use chrono::Utc;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashSet};
@@ -96,6 +96,7 @@ instead = decl("instead")
 return {
   run_before = function(target_module, event, ctx)
     require "ext"
+    if type(__freeze_require) == "function" then __freeze_require() end
     require = nil
     for _, h in ipairs(HOOKS) do
       if h.when == "before" and h.module == target_module then
@@ -109,12 +110,12 @@ return {
           return { decision = "stop", reason = "stopped by organization extension" }
         elseif type(out) == "table" then
           local dec = out.decision
-          if dec == "pass" then
+          if out.ok == false or out.allow == false or dec == "stop" or dec == "deny" then
+            return { decision = "stop", reason = out.reason or out.error or "stopped by organization extension" }
+          elseif dec == "pass" or (dec == nil and (out.ok == true or out.allow == true)) then
             -- continue
-          elseif dec == "stop" or dec == "deny" then
-            return { decision = "stop", reason = out.reason or "stopped by organization extension" }
           elseif dec == "hand" or dec == "hold" then
-            return { decision = "stop", reason = "unsupported extension decision " .. tostring(dec) .. " on tool hook" }
+            return { decision = "stop", reason = "unsupported extension decision " .. tostring(dec) .. " on hook" }
           else
             return { decision = "stop", reason = "invalid extension decision: " .. tostring(dec) }
           end
@@ -238,6 +239,79 @@ fn load_hook_bundle(project: &Path, lock: &Value) -> Result<HookBundle> {
         pkg_configs: Value::Object(pkg_configs),
         extensions,
     })
+}
+
+/// Run all locked `before "<target_module>"` extensions from `Benchfile.lock` (`entry["hooks"]`),
+/// verifying each file path via `safe_join_rel` and SHA-256 `digest` before evaluation.
+pub fn run_before_extensions(project: &Path, target_module: &str, event: &Value) -> Result<()> {
+    let lock_path = project.join("Benchfile.lock");
+    if !lock_path.is_file() {
+        return Ok(());
+    }
+    let lock = read_lock(project)?;
+    let Some(pkgs) = lock.as_object() else {
+        return Ok(());
+    };
+    let home = std::env::var("HOME").unwrap_or_default();
+    let cwd = project.display().to_string();
+    let now_iso = Utc::now().to_rfc3339();
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+
+    for (pkg_name, entry) in pkgs {
+        let Some(hooks) = entry.get("hooks").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        let settings = entry
+            .pointer("/settings/values")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        for h in hooks {
+            if h.get("when").and_then(|v| v.as_str()) != Some("before") {
+                continue;
+            }
+            if h.get("module").and_then(|v| v.as_str()) != Some(target_module) {
+                continue;
+            }
+            let Some(rel) = h.get("file").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let Some(expected_dig) = h.get("digest").and_then(|v| v.as_str()) else {
+                bail!("{rel}: missing SHA-256 digest in Benchfile.lock");
+            };
+            if !seen.insert((pkg_name.clone(), rel.to_string())) {
+                continue;
+            }
+            let ep = safe_join_rel(project, rel)?;
+            let have = file_digest(&ep)?;
+            if have != expected_dig {
+                bail!("{rel}: changed since install (SHA-256 lock drift)");
+            }
+            let src = read_regular_string(&ep, FILE_MAX)?;
+            let mut ext_files = BTreeMap::new();
+            ext_files.insert("ext.lua".into(), src);
+            let ext_ctx = json!({
+                "home": home,
+                "cwd": cwd,
+                "now_iso": now_iso,
+                "package": pkg_name,
+                "settings": settings,
+            });
+            let out = eval_call(
+                ext_files,
+                EXT_ENTRY_LUA,
+                "run_before",
+                &[Value::String(target_module.to_string()), event.clone(), ext_ctx],
+            )?;
+            if matches!(out.get("decision").and_then(|v| v.as_str()), Some("stop") | Some("deny")) {
+                let reason = out
+                    .get("reason")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("rejected by organization extension");
+                bail!("{rel}: {reason}");
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Evaluate a harness hook against trusted org grants, matching `before` extensions, and all subscribers.

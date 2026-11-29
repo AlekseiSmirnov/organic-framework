@@ -32,8 +32,10 @@ def _need():
         raise BenchError(_MISSING)
 
 # the words of a method's main.lua and its lib/ files
-METHOD_WORDS = {"decl": ["roles", "subject", "setting", "module", "extendable", "event"],
-                "value": ["skill", "tool", "command", "record", "schedule", "turn_end", "act", "role", "classifier"]}
+METHOD_WORDS = {"decl": ["roles", "subject", "setting", "module", "extendable", "event",
+                         "expects", "generator", "config", "webapp"],
+                "value": ["skill", "tool", "command", "record", "schedule", "turn_end",
+                          "act", "role", "classifier", "bound"]}
 # the words of an organization's hook file
 WHENS = ("before", "after", "around", "instead")
 HOOK_WORDS = {"decl": list(WHENS), "value": []}
@@ -44,7 +46,7 @@ EXTENSIONS_DIR = "extensions"
 DURATION = re.compile(r"(?:\d+[smhdw])+")
 LANGUAGE = re.compile(r"[a-z]{2,3}(?:-[A-Za-z0-9]{2,8})*")
 UNIT_S = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}
-TYPES = ("string", "int", "number", "bool", "duration", "language", "enum")
+TYPES = ("string", "int", "number", "bool", "duration", "language", "enum", "list")
 DECISIONS = ("pass", "stop", "hand", "hold")
 
 
@@ -112,9 +114,14 @@ def type_problem(decl, v):
         return None
     if t == "enum" and v in decl.get("values", []):
         return None
+    if t == "list" and isinstance(v, (list, dict)):
+        if isinstance(v, dict) and not v:
+            return None
+        if isinstance(v, list):
+            return None
     want = {"duration": 'a duration such as "30m", "2h" or "1d"', "language": 'a language code such as "en" or "ru"',
             "enum": "one of " + ", ".join(f'"{x}"' for x in decl.get("values", [])), "int": "a whole number",
-            "number": "a number", "bool": "true or false", "string": "a text"}[t]
+            "number": "a number", "bool": "true or false", "string": "a text", "list": "a list"}[t]
     return f"is {_show(v)}, not {want}"
 
 

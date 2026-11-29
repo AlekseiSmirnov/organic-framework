@@ -9,12 +9,12 @@ Follow [`docs/migrate-v1-to-v2.md`](docs/migrate-v1-to-v2.md) end-to-end. Never 
 
 ## Sequence
 
-1. **Install v2 side-by-side (`~/of-v2/`):** binaries (`of-rs`, `of-hook-rs`, `of-server-rs`), 15 pure-Lua Bench packages (`~/of-v2/packages/`), and `of-switch` shims (`default: v1`). Never run heavy `cargo` builds on a laptop.
+1. **Install v2 side-by-side (`~/of-v2/`):** binaries (`of-rs`, `of-hook-rs`, `of-server-rs`), 16 pure-Lua Bench packages (`~/of-v2/packages/`), and `of-switch` shims (`default: v1`). Never run heavy `cargo` builds on a laptop.
 2. **Convert the registry with zero semantic drift:**
    - `python3 ~/of-v2/organic-framework/bin/of_org_lua.py <org-dir>` (verify `"diffs": []`)
    - `python3 ~/of-v2/organic-framework/bin/of_org_lua.py <org-dir> --apply`
 3. **Author declarative v2 org files:**
-   - `Benchfile` (`use "of-standard"`)
+   - `Benchfile` (`package "of-standard" { path = "/path/to/of-v2/packages/of-standard" }`)
    - `security/rules.lua` (protect `~/.config/<org>/**`, `~/.codex/auth.json`, `~/.codex/.credentials.json`, `~/.codex/secrets/**`, `~/.local/state/of/doors/**`)
    - `config/access.lua` (replace ad-hoc credential scripts and harness-stored tokens with `of-supervisor` Doors: `kube`/`http_proxy` on `0600` Unix socket, `github_app`, `ssh_door`, `mcp_door`)
 4. **Lock and start `of-supervisor`:**

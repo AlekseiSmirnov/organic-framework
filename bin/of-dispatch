@@ -76,7 +76,12 @@ def _dispatch_rust_pre_tool_use(org_path, stdin_bytes):
             s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             s.settimeout(5.0)
             s.connect(sock_path)
-            req = json.dumps({"event": "PreToolUse", "harness": harness, "payload": payload}) + "\n"
+            req = json.dumps({
+                "event": "PreToolUse",
+                "harness": harness,
+                "project": org_path,
+                "payload": payload,
+            }) + "\n"
             s.sendall(req.encode("utf-8"))
             buf = b""
             while not buf.endswith(b"\n"):
@@ -86,7 +91,10 @@ def _dispatch_rust_pre_tool_use(org_path, stdin_bytes):
                 buf += chunk
             s.close()
             if buf:
-                res = json.loads(buf.decode("utf-8"))
+                parsed = json.loads(buf.decode("utf-8"))
+                # On multi-org project_mismatch, fall through to per-project of-hook-rs.
+                if isinstance(parsed, dict) and parsed.get("rule") != "project_mismatch":
+                    res = parsed
         except Exception:
             res = None
 

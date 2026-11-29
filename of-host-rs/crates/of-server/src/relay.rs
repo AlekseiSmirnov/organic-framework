@@ -127,13 +127,22 @@ fn atomic_write_0600(path: &Path, data: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-    fs::write(&tmp, data)?;
+    let fname = path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "file".into());
+    let tmp = path.with_file_name(format!(".{fname}.tmp.{}.{}", std::process::id(), Uuid::now_v7()));
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
     }
+    let mut f = opts.open(&tmp)?;
+    f.write_all(data)?;
+    f.sync_all()?;
+    drop(f);
     fs::rename(&tmp, path)?;
     Ok(())
 }
@@ -905,8 +914,8 @@ impl CoordHttpClient {
                             )
                             .await?
                         }
-                    } else {
-                        let tcp = TcpStream::connect((parsed.host.as_str(), parsed.port)).await?;
+                    } else if let Some(tcp_target) = r.strip_prefix("tcp:") {
+                        let tcp = TcpStream::connect(tcp_target).await?;
                         if parsed.https {
                             let conn = self.tls_connector(&parsed.host, parsed.port)?;
                             let sni = make_server_name(&parsed.host)?;
@@ -935,6 +944,8 @@ impl CoordHttpClient {
                             )
                             .await?
                         }
+                    } else {
+                        return Err(anyhow!("unsupported route {r:?}"));
                     }
                 } else {
                     let tcp = TcpStream::connect((parsed.host.as_str(), parsed.port)).await?;

@@ -256,7 +256,7 @@ pub fn verify_grant_signature(grant: &Value, pubkeys: &[String]) -> Result<bool>
         fs::write(&sig_path, &sig_bytes)?;
     }
 
-    let mut child = Command::new("ssh-keygen")
+    let mut child = Command::new("/usr/bin/ssh-keygen")
         .args([
             "-Y",
             "verify",
@@ -309,7 +309,7 @@ pub struct GrantsSummary {
 }
 
 /// Strict active check with RFC3339 timestamp parsing (fails closed on invalid non-null `expires`).
-fn is_grant_currently_active(g: &Value, now: DateTime<Utc>) -> Result<bool> {
+pub fn is_grant_currently_active(g: &Value, now: DateTime<Utc>) -> Result<bool> {
     if let Some(rev) = g.get("revoked") {
         match rev {
             Value::Null | Value::Bool(false) => {}

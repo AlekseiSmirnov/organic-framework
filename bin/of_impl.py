@@ -222,40 +222,39 @@ def resolve(tool="of", argv=(), env=None, cwd=None, stdin_bytes=None):
         chosen_name = env_impl
         reason = f"OF_IMPL={env_impl}"
 
-    # 2. Resolve org from CLI flags, env, hook payload, or cwd
-    if chosen_name is None:
-        org_flag = _extract_flag(argv, "--org") or env.get("OF_ORG")
-        entry = find_org(org_flag, orgs_doc) if org_flag else None
-        if entry is not None:
-            chosen_org = org_name(entry)
-            if entry.get("implementation"):
-                chosen_name = str(entry["implementation"])
-                reason = f"org {chosen_org} (--org/OF_ORG)"
-        if chosen_name is None:
-            proj = _extract_flag(argv, "--project")
-            if proj:
-                entry = match_org_by_path(proj, orgs_doc)
-                if entry is not None:
-                    chosen_org = org_name(entry)
-                    if entry.get("implementation"):
-                        chosen_name = str(entry["implementation"])
-                        reason = f"org {chosen_org} (--project)"
-        if chosen_name is None and (tool in ("of-hook", "of-statusline") or (tool == "of" and argv[:1] == ["hook"])) and stdin_bytes:
-            hook_path = _extract_hook_path(stdin_bytes)
-            if hook_path:
-                entry = match_org_by_path(hook_path, orgs_doc)
-                if entry is not None:
-                    chosen_org = org_name(entry)
-                    if entry.get("implementation"):
-                        chosen_name = str(entry["implementation"])
-                        reason = f"org {chosen_org} (hook payload)"
-        if chosen_name is None:
-            entry = match_org_by_path(cwd, orgs_doc)
+    # 2. Always resolve org from CLI flags, env, hook payload, or cwd (even when OF_IMPL is pinned)
+    org_flag = _extract_flag(argv, "--org") or env.get("OF_ORG")
+    entry = find_org(org_flag, orgs_doc) if org_flag else None
+    if entry is not None:
+        chosen_org = org_name(entry)
+        if chosen_name is None and entry.get("implementation"):
+            chosen_name = str(entry["implementation"])
+            reason = f"org {chosen_org} (--org/OF_ORG)"
+    if chosen_org is None:
+        proj = _extract_flag(argv, "--project")
+        if proj:
+            entry = match_org_by_path(proj, orgs_doc)
             if entry is not None:
                 chosen_org = org_name(entry)
-                if entry.get("implementation"):
+                if chosen_name is None and entry.get("implementation"):
                     chosen_name = str(entry["implementation"])
-                    reason = f"org {chosen_org} (cwd)"
+                    reason = f"org {chosen_org} (--project)"
+    if chosen_org is None and (tool in ("of-hook", "of-statusline") or (tool == "of" and argv[:1] == ["hook"])) and stdin_bytes:
+        hook_path = _extract_hook_path(stdin_bytes)
+        if hook_path:
+            entry = match_org_by_path(hook_path, orgs_doc)
+            if entry is not None:
+                chosen_org = org_name(entry)
+                if chosen_name is None and entry.get("implementation"):
+                    chosen_name = str(entry["implementation"])
+                    reason = f"org {chosen_org} (hook payload)"
+    if chosen_org is None:
+        entry = match_org_by_path(cwd, orgs_doc)
+        if entry is not None:
+            chosen_org = org_name(entry)
+            if chosen_name is None and entry.get("implementation"):
+                chosen_name = str(entry["implementation"])
+                reason = f"org {chosen_org} (cwd)"
 
     # 3. Fallback to default implementation
     if chosen_name is None:

@@ -46,19 +46,27 @@ def run_asks(conn):
 def run_handover_scopes(conn):
     import json
     import of_handover
-    # Bounded incremental read: use the handover_scopes fold view when populated, else bounded query.
     rows = []
-    for ev_id, ts, name, pos, pl_s in conn.execute(
-        "SELECT event_id, ts, name, position, payload FROM event "
-        "WHERE name IN ('of.handover_created','of.handover_accepted','of.handover_withdrawn',"
-        "'of.handover_declined','of.handover_expired','of.handover_completed','of.handover_rejected') "
-        "AND rowid > 0 ORDER BY rowid ASC LIMIT 10000"
-    ):
-        try:
-            pl = json.loads(pl_s) if isinstance(pl_s, str) else (pl_s or {})
-        except ValueError:
-            pl = {}
-        rows.append({"event_id": ev_id, "ts": ts, "name": name, "position": pos, "payload": pl})
+    last_rowid = 0
+    while True:
+        batch = list(conn.execute(
+            "SELECT rowid, event_id, ts, name, position, payload FROM event "
+            "WHERE name IN ('of.handover_created','of.handover_accepted','of.handover_withdrawn',"
+            "'of.handover_declined','of.handover_expired','of.handover_completed','of.handover_rejected') "
+            "AND rowid > ? ORDER BY rowid ASC LIMIT 5000",
+            (last_rowid,),
+        ))
+        if not batch:
+            break
+        for rid, ev_id, ts, name, pos, pl_s in batch:
+            last_rowid = rid
+            try:
+                pl = json.loads(pl_s) if isinstance(pl_s, str) else (pl_s or {})
+            except ValueError:
+                pl = {}
+            rows.append({"event_id": ev_id, "ts": ts, "name": name, "position": pos, "payload": pl})
+        if len(batch) < 5000:
+            break
     of_handover.write_scopes(of_handover.project(rows))
     return 0
 
@@ -96,28 +104,28 @@ def run_paste(conn):
 
 
 def main():
+    handlers = {
+        "asks": run_asks,
+        "handover_scopes": run_handover_scopes,
+        "waits": run_waits,
+        "blocked": run_blocked,
+        "prompt_origin": run_prompt_origin,
+        "capacity": run_capacity,
+        "paste": run_paste,
+    }
     if len(sys.argv) < 2:
         print("usage: of_listen_step.py <asks|handover_scopes|waits|blocked|prompt_origin|capacity|paste>", file=sys.stderr)
         return 2
     target = sys.argv[1]
+    fn = handlers.get(target)
+    if fn is None:
+        print(f"unknown oneshot processor: {target}", file=sys.stderr)
+        return 2
     lk = _lock(target)
     if lk is None:
         return 0
     try:
         conn = of_store.connect()
-        handlers = {
-            "asks": run_asks,
-            "handover_scopes": run_handover_scopes,
-            "waits": run_waits,
-            "blocked": run_blocked,
-            "prompt_origin": run_prompt_origin,
-            "capacity": run_capacity,
-            "paste": run_paste,
-        }
-        fn = handlers.get(target)
-        if fn is None:
-            print(f"unknown oneshot processor: {target}", file=sys.stderr)
-            return 2
         return fn(conn)
     finally:
         try:

@@ -82,21 +82,26 @@ function M.spawn_spec(resolved, opts)
     return { ok = false, error = "unknown harness: " .. tostring(hname) }
   end
   local argv = { h.binary }
+  local has_resume = (type(opts.resume_id) == "string" and opts.resume_id ~= "" and h.supports_resume ~= false)
+  if has_resume and (hname == "codex" or h.binary == "codex") then
+    argv[#argv + 1] = "resume"
+    argv[#argv + 1] = opts.resume_id
+  end
   for _, a in ipairs(h.args or {}) do argv[#argv + 1] = a end
-  if opts.model and opts.model ~= "" then
+  if type(opts.model) == "string" and opts.model ~= "" then
     argv[#argv + 1] = "--model"
     argv[#argv + 1] = opts.model
   end
-  if opts.resume_id and opts.resume_id ~= "" and h.supports_resume then
+  if has_resume and hname ~= "codex" and h.binary ~= "codex" then
     argv[#argv + 1] = "--resume"
     argv[#argv + 1] = opts.resume_id
   end
   local env = { OF_AUTOMATION = "1", SSH_AUTH_SOCK = "" }
-  if opts.config_dir and opts.config_dir ~= "" and h.config_env and h.config_env ~= "" then
+  if type(opts.config_dir) == "string" and opts.config_dir ~= "" and type(h.config_env) == "string" and h.config_env ~= "" then
     env[h.config_env] = opts.config_dir
   end
-  if opts.position and opts.position ~= "" then env.OF_POSITION = opts.position end
-  if opts.org and opts.org ~= "" then env.OF_ORG = opts.org end
+  if type(opts.position) == "string" and opts.position ~= "" then env.OF_POSITION = opts.position end
+  if type(opts.org) == "string" and opts.org ~= "" then env.OF_ORG = opts.org end
 
   local term = (resolved.terminals or {})[resolved.default_terminal or "herdr"] or {}
   return {

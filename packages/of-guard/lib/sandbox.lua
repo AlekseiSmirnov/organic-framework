@@ -87,16 +87,18 @@ function M.compile_bwrap(rules, opts)
     args[#args + 1] = a
   end
 
-  -- Bind allow_unix_sockets parent directories so agents can reach hook.sock
+  -- Bind-mount ONLY the exact allowed Unix socket file (never its parent directory,
+  -- which may hold other positions' credentials or door tokens).
+  local allow_socks = (rules and type(rules.allow_unix_sockets) == "table" and #rules.allow_unix_sockets > 0)
+    and rules.allow_unix_sockets or opts.allow_unix_sockets or {}
   local sock_seen = {}
-  for _, s in ipairs((rules and rules.allow_unix_sockets) or opts.allow_unix_sockets or {}) do
+  for _, s in ipairs(allow_socks) do
     local sp = paths.expand_home(s, home)
-    local dir = sp:match("^(.+)/[^/]+$")
-    if dir and dir ~= "" and not sock_seen[dir] then
-      sock_seen[dir] = true
+    if sp ~= "" and sp:sub(1, 1) == "/" and not sock_seen[sp] then
+      sock_seen[sp] = true
       args[#args + 1] = "--bind-try"
-      args[#args + 1] = dir
-      args[#args + 1] = dir
+      args[#args + 1] = sp
+      args[#args + 1] = sp
     end
   end
 
@@ -168,8 +170,10 @@ function M.compile_macos(rules, opts)
   for _, g in ipairs((rules and rules.deny_write) or {}) do
     deny_write[#deny_write + 1] = paths.expand_home(g, home)
   end
+  local allow_socks = (rules and type(rules.allow_unix_sockets) == "table" and #rules.allow_unix_sockets > 0)
+    and rules.allow_unix_sockets or opts.allow_unix_sockets or {}
   local sockets = {}
-  for _, s in ipairs((rules and rules.allow_unix_sockets) or opts.allow_unix_sockets or {}) do
+  for _, s in ipairs(allow_socks) do
     sockets[#sockets + 1] = paths.expand_home(s, home)
   end
 
@@ -178,22 +182,60 @@ function M.compile_macos(rules, opts)
     '(import "bsd.sb")',
     "(allow default)",
   }
-  local function emit_deny(op, d, is_file)
+  local function emit_deny_subpath(op, d)
     local esc = sb_escape(d)
-    local kind = is_file and "literal" or "subpath"
-    sb[#sb + 1] = string.format('(deny %s (%s "%s"))', op, kind, esc)
+    -- Always use `subpath` in Seatbelt (valid for both files and directories, preventing dotted-dir bypasses).
+    sb[#sb + 1] = string.format('(deny %s (subpath "%s"))', op, esc)
     if d:sub(1, 7) == "/Users/" then
-      sb[#sb + 1] = string.format('(deny %s (%s "/System/Volumes/Data%s"))', op, kind, esc)
+      sb[#sb + 1] = string.format('(deny %s (subpath "/System/Volumes/Data%s"))', op, esc)
+    end
+  end
+  local function glob_to_sb_regex(glob)
+    local g = paths.expand_home(glob, home)
+    local out = { "^" }
+    local i, n = 1, #g
+    while i <= n do
+      local c = g:sub(i, i)
+      if c == "*" and g:sub(i + 1, i + 1) == "*" then
+        if g:sub(i + 2, i + 2) == "/" then
+          out[#out + 1] = "(.*/)?"
+          i = i + 3
+        else
+          out[#out + 1] = ".*"
+          i = i + 2
+        end
+      elseif c == "*" then
+        out[#out + 1] = "[^/]*"
+        i = i + 1
+      elseif c == "?" then
+        out[#out + 1] = "[^/]"
+        i = i + 1
+      elseif c:match("[%.%^%$%+%-%(%)%[%]%{%}%|\\]") then
+        out[#out + 1] = "\\" .. c
+        i = i + 1
+      else
+        out[#out + 1] = c
+        i = i + 1
+      end
+    end
+    out[#out + 1] = "$"
+    return table.concat(out)
+  end
+  local function emit_deny_glob(op, g)
+    local d = literal_prefix(g, home)
+    if d then
+      emit_deny_subpath(op, d)
+    elseif type(g) == "string" and g:find("%*%*") then
+      local re = sb_escape(glob_to_sb_regex(g))
+      sb[#sb + 1] = string.format('(deny %s (regex #"%s"))', op, re)
     end
   end
 
   for _, g in ipairs((rules and rules.deny_read) or {}) do
-    local d = literal_prefix(g, home)
-    if d then emit_deny("file-read*", d, is_file_like(g, d, opts)) end
+    emit_deny_glob("file-read*", g)
   end
   for _, g in ipairs((rules and rules.deny_write) or {}) do
-    local d = literal_prefix(g, home)
-    if d then emit_deny("file-write*", d, is_file_like(g, d, opts)) end
+    emit_deny_glob("file-write*", g)
   end
 
   return {

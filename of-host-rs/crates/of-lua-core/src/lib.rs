@@ -15,7 +15,7 @@ pub mod hooks;
 pub mod sandbox;
 
 use anyhow::{anyhow, bail, Context, Result};
-use mlua::{ChunkMode, HookTriggers, Lua, LuaSerdeExt, StdLib, Table, Value, VmState};
+use mlua::{ChunkMode, HookTriggers, Lua, StdLib, Table, Value, VmState};
 use serde_json::{Map, Value as JsonValue};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
@@ -535,10 +535,65 @@ pub fn lua_to_json_bounded(val: &Value) -> Result<JsonValue> {
                 seen.remove(&ptr);
                 Ok(out)
             }
+            Value::LightUserData(ud) if ud.0.is_null() => Ok(JsonValue::Null),
             other => bail!("unsupported value type {:?} cannot leave Lua sandbox", other.type_name()),
         }
     }
     conv(val, 0, &mut seen, &mut bytes)
+}
+
+/// Convert JSON into Lua values without injecting `mlua::NULL` lightuserdata.
+/// JSON `null` becomes Lua `nil` (omitted in tables) so Lua truthiness checks and round-trips work.
+pub fn json_to_lua_value(lua: &Lua, val: &JsonValue) -> Result<Value> {
+    fn conv(lua: &Lua, val: &JsonValue, depth: usize) -> Result<Value> {
+        if depth > MAX_JSON_DEPTH {
+            bail!("json_to_lua_value: nesting depth exceeds {MAX_JSON_DEPTH}");
+        }
+        match val {
+            JsonValue::Null => Ok(Value::Nil),
+            JsonValue::Bool(b) => Ok(Value::Boolean(*b)),
+            JsonValue::Number(n) => {
+                if let Some(i) = n.as_i64() {
+                    Ok(Value::Integer(i))
+                } else if let Some(u) = n.as_u64() {
+                    if u <= i64::MAX as u64 {
+                        Ok(Value::Integer(u as i64))
+                    } else {
+                        Ok(Value::Number(u as f64))
+                    }
+                } else {
+                    let f = n.as_f64().unwrap_or(0.0);
+                    if !f.is_finite() {
+                        Ok(Value::Nil)
+                    } else {
+                        Ok(Value::Number(f))
+                    }
+                }
+            }
+            JsonValue::String(s) => Ok(Value::String(lua.create_string(s.as_bytes())?)),
+            JsonValue::Array(arr) => {
+                let t = lua.create_table_with_capacity(arr.len(), 0)?;
+                for (i, item) in arr.iter().enumerate() {
+                    let lv = conv(lua, item, depth + 1)?;
+                    if !matches!(lv, Value::Nil) {
+                        t.raw_set(i + 1, lv)?;
+                    }
+                }
+                Ok(Value::Table(t))
+            }
+            JsonValue::Object(map) => {
+                let t = lua.create_table_with_capacity(0, map.len())?;
+                for (k, v) in map {
+                    if !v.is_null() {
+                        let lv = conv(lua, v, depth + 1)?;
+                        t.raw_set(k.as_str(), lv)?;
+                    }
+                }
+                Ok(Value::Table(t))
+            }
+        }
+    }
+    conv(lua, val, 0)
 }
 
 /// Normalize known list-typed keys where Lua empty table `{}` became JSON `{}` -> `[]`.
@@ -547,12 +602,18 @@ pub fn normalize_empty_arrays(val: &mut JsonValue) {
         "warnings", "records", "inject", "args", "allow_egress", "denyRead", "denyWrite",
         "allowedDomains", "allowUnixSockets", "findings", "missing", "actions", "skipped",
         "cards", "panels", "unset_if_nested", "hook_events", "argv", "never_auto_move",
-        "deny_read", "deny_write", "command_rules", "options", "tags", "values", "grants",
+        "deny_read", "deny_write", "command_rules", "deny_commands", "options", "tags", "values",
+        "grants", "asks", "groups", "who", "ask_ids", "stale", "dead_end", "escalation_due",
+        "positions", "answers", "protected_paths", "deny_endpoints",
     ];
     match val {
         JsonValue::Object(map) => {
             for (k, v) in map.iter_mut() {
-                if ARRAY_KEYS.contains(&k.as_str()) {
+                let is_list_key = ARRAY_KEYS.contains(&k.as_str())
+                    || k.ends_with("_domains")
+                    || k.ends_with("_paths")
+                    || k.ends_with("_endpoints");
+                if is_list_key {
                     if let JsonValue::Object(inner) = v {
                         if inner.is_empty() {
                             *v = JsonValue::Array(vec![]);
@@ -596,7 +657,7 @@ pub fn eval_call(
     let func: mlua::Function = module.get(fn_name)?;
     let mut lua_args = Vec::with_capacity(args.len());
     for a in args {
-        lua_args.push(lua.to_value(a)?);
+        lua_args.push(json_to_lua_value(&lua, a)?);
     }
     let result: Value = func.call(mlua::MultiValue::from_vec(lua_args))?;
     if killed.load(Ordering::Relaxed) {
@@ -647,5 +708,34 @@ mod tests {
 
         // Binary bytecode must be rejected
         assert!(eval_call(BTreeMap::new(), "\x1bLuaQ", "run", &[]).is_err());
+    }
+
+    #[test]
+    fn json_nulls_become_lua_nil_and_round_trip_cleanly() {
+        let entry = r#"
+            return {
+              echo = function(x)
+                return {
+                  rejected_is_nil = (x.rejected == nil),
+                  nested_is_nil = (x.nested.a == nil),
+                  kept = x.nested.b,
+                  copy = x,
+                  asks = {},
+                  protected_paths = {},
+                }
+              end
+            }
+        "#;
+        let input = serde_json::json!({
+            "rejected": null,
+            "nested": { "a": null, "b": "ok" },
+            "arr": [1, null, 3]
+        });
+        let out = eval_call(BTreeMap::new(), entry, "echo", &[input]).unwrap();
+        assert_eq!(out["rejected_is_nil"], true);
+        assert_eq!(out["nested_is_nil"], true);
+        assert_eq!(out["kept"], "ok");
+        assert_eq!(out["asks"], JsonValue::Array(vec![]));
+        assert_eq!(out["protected_paths"], JsonValue::Array(vec![]));
     }
 }

@@ -104,7 +104,14 @@ end
 
 local function toml_str(s)
   s = tostring(s or "")
-  s = s:gsub("\\", "\\\\"):gsub('"', '\\"'):gsub("\n", "\\n"):gsub("\r", "\\r")
+  s = s:gsub("\\", "\\\\")
+       :gsub('"', '\\"')
+       :gsub("\b", "\\b")
+       :gsub("\f", "\\f")
+       :gsub("\n", "\\n")
+       :gsub("\r", "\\r")
+       :gsub("\t", "\\t")
+       :gsub("[%z\1-\31\127]", function(c) return string.format("\\u%04x", string.byte(c)) end)
   return '"' .. s .. '"'
 end
 
@@ -181,7 +188,7 @@ local function build_codex_profile(org_name, pos, opts)
     local url = mcp_doors[mname]
     if type(url) == "string" and url ~= "" then
       lines[#lines + 1] = ""
-      lines[#lines + 1] = "[mcp_servers." .. mname .. "]"
+      lines[#lines + 1] = "[mcp_servers." .. toml_str(mname) .. "]"
       lines[#lines + 1] = "url = " .. toml_str(url)
     end
   end
@@ -234,8 +241,15 @@ local function build_plan(mode, ctx, settings)
   local harness_key, runtime_short = normalize_runtime(req_runtime, resolved.default_harness)
   local prev_account = opt_str(cur_holder.account) or ""
   local prev_runtime_short = select(2, normalize_runtime(opt_str(cur_holder.runtime) or runtime_short, resolved.default_harness))
-  local session_id = opt_str(ctx.session) or opt_str(cur_holder.session) or ""
-  local account = opt_str(ctx.account) or prev_account
+  -- Never inherit a session ID across incompatible harness runtimes unless caller explicitly passed one.
+  local inherited_sid = (prev_runtime_short == runtime_short) and opt_str(cur_holder.session) or nil
+  local session_id = opt_str(ctx.session) or inherited_sid or ""
+  local account
+  if ctx.account ~= nil then
+    account = (type(ctx.account) == "string") and ctx.account or ""
+  else
+    account = prev_account
+  end
   local cwd = expand_home_path(opt_str(ctx.cwd) or opt_str(cur_holder.cwd) or opt_str(ctx.project_dir) or ".", home_dir)
   local pane = opt_str(ctx.pane) or opt_str(cur_holder.pane) or ""
   local model = opt_str(ctx.model)
@@ -349,8 +363,8 @@ local function build_plan(mode, ctx, settings)
   local new_holder = deep_copy(cur_holder)
   new_holder.kind = "agent"
   new_holder.runtime = runtime_short
-  if session_id ~= "" then new_holder.session = session_id end
-  if account ~= "" then new_holder.account = account end
+  if session_id ~= "" then new_holder.session = session_id else new_holder.session = nil end
+  if account ~= "" then new_holder.account = account else new_holder.account = nil end
   if cwd ~= "" then new_holder.cwd = cwd end
   if pane ~= "" then new_holder.pane = pane end
   org_tbl.positions[idx].holder = new_holder

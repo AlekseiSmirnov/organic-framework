@@ -4,9 +4,12 @@ local M = {}
 function M.expand_home(p, home)
   if type(p) ~= "string" then return "" end
   if home and home ~= "" then
-    p = p:gsub("%${HOME}", home):gsub("%$HOME([^A-Za-z0-9_])", home .. "%1"):gsub("%$HOME$", home)
-    if p == "~" then return home end
-    if p:sub(1, 2) == "~/" then return home .. p:sub(2) end
+    local h = home
+    if #h > 1 then h = h:gsub("/+$", "") end
+    local h_esc = h:gsub("%%", "%%%%")
+    p = p:gsub("%${HOME}", h_esc):gsub("%$HOME([^A-Za-z0-9_])", h_esc .. "%1"):gsub("%$HOME$", h_esc)
+    if p == "~" then return h end
+    if p:sub(1, 2) == "~/" then return h .. p:sub(2) end
   end
   return p
 end

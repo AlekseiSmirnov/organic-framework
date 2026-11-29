@@ -1150,16 +1150,9 @@ async fn run_door_cmd(sub: DoorCmd) -> Result<()> {
             Ok(())
         }
         DoorCmd::Env { name, env_var, socket, deny_subcmd, cmd } => {
-            let argv_args = &cmd[1..];
-            for rule in &deny_subcmd {
-                let parts: Vec<&str> = rule.split_whitespace().collect();
-                if !parts.is_empty()
-                    && argv_args.len() >= parts.len()
-                    && argv_args.iter().zip(parts.iter()).all(|(a, b)| a == b)
-                {
-                    eprintln!("DENIED: subcommand {:?} is disabled on door {:?}", rule, name);
-                    std::process::exit(2);
-                }
+            if let Some(matched) = find_denied_subcmd(&cmd[1..], &deny_subcmd) {
+                eprintln!("DENIED: subcommand {:?} is disabled on door {:?}", matched, name);
+                std::process::exit(2);
             }
             let resp = fetch_door_token(socket, &name)?;
             let tok = resp
@@ -1353,7 +1346,6 @@ async fn run_door_cmd(sub: DoorCmd) -> Result<()> {
         DoorCmd::Bridge { socket, rewrite_env, default_file, from_url, cmd } => {
             #[cfg(unix)]
             {
-                use std::os::unix::fs::PermissionsExt;
                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
                 let local_addr = listener.local_addr()?;
                 let bridge_url = format!("http://127.0.0.1:{}", local_addr.port());
@@ -1396,8 +1388,16 @@ async fn run_door_cmd(sub: DoorCmd) -> Result<()> {
                                 .map(|d| d.as_nanos())
                                 .unwrap_or(0);
                             let tp = std::env::temp_dir().join(format!("of-door-bridge-{pid}-{ts}.cfg"));
-                            std::fs::write(&tp, rewritten)?;
-                            std::fs::set_permissions(&tp, std::fs::Permissions::from_mode(0o600))?;
+                            {
+                                use std::io::Write as _;
+                                use std::os::unix::fs::OpenOptionsExt;
+                                let mut f = std::fs::OpenOptions::new()
+                                    .write(true)
+                                    .create_new(true)
+                                    .mode(0o600)
+                                    .open(&tp)?;
+                                f.write_all(rewritten.as_bytes())?;
+                            }
                             child.env(&env_var, &tp);
                             tmp_cfg = Some(tp);
                         }
@@ -1421,5 +1421,86 @@ async fn run_door_cmd(sub: DoorCmd) -> Result<()> {
                 Err(anyhow!("door bridge is supported on Unix platforms only"))
             }
         }
+    }
+}
+
+/// Match denied subcommands robustly even when callers pass leading flags (e.g., `-R org/repo pr merge`,
+/// `--hostname example.com auth token`, or `--flag=val subcmd`).
+fn find_denied_subcmd(argv: &[String], deny_rules: &[String]) -> Option<String> {
+    if deny_rules.is_empty() {
+        return None;
+    }
+    // Extract non-flag positional tokens while skipping common option/value pairs.
+    let mut pos_tokens: Vec<&str> = Vec::new();
+    let mut i = 0usize;
+    let mut after_ddash = false;
+    while i < argv.len() {
+        let a = argv[i].as_str();
+        if !after_ddash && a == "--" {
+            after_ddash = true;
+            i += 1;
+            continue;
+        }
+        if !after_ddash && a.starts_with('-') && a.len() > 1 {
+            if a.contains('=') {
+                i += 1;
+                continue;
+            }
+            // Value-taking single-letter or long flags commonly placed before subcommands
+            if matches!(
+                a,
+                "-R" | "-H" | "-C" | "-c" | "-f" | "-n" | "-u" | "-o"
+                    | "--repo" | "--hostname" | "--host" | "--config" | "--context" | "--namespace"
+            ) && i + 1 < argv.len()
+            {
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        pos_tokens.push(a);
+        i += 1;
+    }
+    for rule in deny_rules {
+        let parts: Vec<&str> = rule.split_whitespace().collect();
+        if parts.is_empty() {
+            continue;
+        }
+        if pos_tokens.len() >= parts.len() {
+            for win in pos_tokens.windows(parts.len()) {
+                if win == parts.as_slice() {
+                    return Some(rule.clone());
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deny_subcmd_catches_leading_flags_and_values() {
+        let rules = vec!["auth token".into(), "pr merge".into()];
+        let a1: Vec<String> = vec!["-R", "org/repo", "pr", "merge", "42"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert_eq!(find_denied_subcmd(&a1, &rules).as_deref(), Some("pr merge"));
+
+        let a2: Vec<String> = vec!["--hostname=example.com", "auth", "token"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert_eq!(find_denied_subcmd(&a2, &rules).as_deref(), Some("auth token"));
+
+        let ok: Vec<String> = vec!["-R", "org/repo", "pr", "view", "42"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert_eq!(find_denied_subcmd(&ok, &rules), None);
     }
 }

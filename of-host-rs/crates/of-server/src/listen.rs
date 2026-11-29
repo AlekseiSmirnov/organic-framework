@@ -633,13 +633,25 @@ pub fn drain_spool(conn: &Connection, state_dir: &Path, budget: Duration) -> Res
             }
             let raw = match fs::read_to_string(&work) {
                 Ok(s) => s,
-                Err(_) => continue,
+                Err(_) => {
+                    let _ = fs::create_dir_all(&spool_dir);
+                    let qpath = spool_dir.join(format!(
+                        "quarantine-{kind}-{}.bin",
+                        SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_millis()
+                    ));
+                    let _ = fs::rename(&work, &qpath);
+                    continue;
+                }
             };
             let lines: Vec<&str> = raw.split('\n').collect();
             let mut done = 0usize;
             let mut stopped_early = false;
 
-            let mut failed_lines: Vec<&str> = Vec::new();
+            let mut quarantined: Vec<&str> = Vec::new();
+            let mut retry_lines: Vec<&str> = Vec::new();
             if conn.execute_batch("BEGIN IMMEDIATE").is_err() {
                 return Ok(count);
             }
@@ -660,14 +672,20 @@ pub fn drain_spool(conn: &Connection, state_dir: &Path, budget: Duration) -> Res
                         } else {
                             insert_hook_record(conn, &obj)
                         };
-                        if res.is_ok() {
-                            count += 1;
-                        } else {
-                            failed_lines.push(trimmed);
+                        match res {
+                            Ok(()) => count += 1,
+                            Err(e) => {
+                                let msg = e.to_string().to_ascii_lowercase();
+                                if msg.contains("database is locked") || msg.contains("busy") {
+                                    retry_lines.push(trimmed);
+                                } else {
+                                    quarantined.push(trimmed);
+                                }
+                            }
                         }
                     }
                     Err(_) => {
-                        failed_lines.push(trimmed);
+                        quarantined.push(trimmed);
                     }
                 }
                 done = idx + 1;
@@ -677,8 +695,27 @@ pub fn drain_spool(conn: &Connection, state_dir: &Path, budget: Duration) -> Res
                 return Ok(count);
             }
 
-            if (stopped_early && done < lines.len()) || !failed_lines.is_empty() {
-                let mut retain: Vec<&str> = failed_lines;
+            if !quarantined.is_empty() {
+                let _ = fs::create_dir_all(&spool_dir);
+                let qpath = spool_dir.join(format!("quarantine-{kind}"));
+                let mut opts = fs::OpenOptions::new();
+                opts.create(true).append(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    opts.mode(0o600);
+                }
+                if let Ok(mut f) = opts.open(&qpath) {
+                    use std::io::Write as _;
+                    for ql in &quarantined {
+                        let _ = f.write_all(ql.as_bytes());
+                        let _ = f.write_all(b"\n");
+                    }
+                }
+            }
+
+            if (stopped_early && done < lines.len()) || !retry_lines.is_empty() {
+                let mut retain: Vec<&str> = retry_lines;
                 if stopped_early && done < lines.len() {
                     retain.extend(lines[done..].iter().copied().filter(|l| !l.trim().is_empty()));
                 }

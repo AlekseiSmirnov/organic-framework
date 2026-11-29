@@ -516,6 +516,7 @@ pub fn open_server_db(state_dir: &Path) -> Result<Connection> {
 }
 
 pub fn build_coord_router(state: Arc<CoordState>) -> Router {
+    let max_body = state.cfg.max_body;
     Router::new()
         .route("/v1/health", get(handle_health))
         .route("/v1/terms", get(handle_terms))
@@ -536,6 +537,7 @@ pub fn build_coord_router(state: Arc<CoordState>) -> Router {
         .route("/v1/enroll", post(handle_post_enroll))
         .route("/v1/machines/:machine_id", delete(handle_delete_machine))
         .route("/v1/metrics", get(handle_metrics))
+        .layer(axum::extract::DefaultBodyLimit::max(max_body))
         .with_state(state)
 }
 
@@ -1013,11 +1015,13 @@ async fn handle_get_coord(
         );
     }
     let after = q.after.max(0);
-    let wait = q.wait.clamp(0.0, MAX_WAIT_S);
+    let wait = if q.wait.is_finite() { q.wait.clamp(0.0, MAX_WAIT_S) } else { 0.0 };
     let deadline = tokio::time::Instant::now() + Duration::from_secs_f64(wait);
 
     loop {
         let notified = st.coord_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         let db = Arc::clone(&st.db);
         let org = q.org.clone();
         let (events, next_seq, last_seq) = tokio::task::spawn_blocking(move || -> (Vec<Value>, i64, i64) {
@@ -1458,6 +1462,12 @@ fn verify_cross_org_grant(
         if g.get("id").and_then(|v| v.as_str()) != Some(grant_id) {
             continue;
         }
+        if g.get("effect").and_then(|v| v.as_str()).unwrap_or("allow") == "deny" {
+            return None;
+        }
+        if !of_lua_core::grants::is_grant_currently_active(g, Utc::now()).unwrap_or(false) {
+            return None;
+        }
         if !of_lua_core::grants::verify_grant_signature(g, &[owner_key.to_string()]).unwrap_or(false) {
             return None;
         }
@@ -1466,17 +1476,17 @@ fn verify_cross_org_grant(
             .get("from_org")
             .and_then(|v| v.as_str())
             .map(|s| s == from_org || s == "*")
-            .unwrap_or(true);
+            .unwrap_or(false);
         let from_ok = scope
             .get("from_positions")
             .and_then(|v| v.as_array())
             .map(|a| a.iter().any(|x| x.as_str() == Some(from_pos) || x.as_str() == Some("*")))
-            .unwrap_or(true);
+            .unwrap_or(false);
         let to_ok = scope
             .get("to_positions")
             .and_then(|v| v.as_array())
             .map(|a| a.iter().any(|x| x.as_str() == Some(to_pos) || x.as_str() == Some("*")))
-            .unwrap_or(true);
+            .unwrap_or(false);
         if org_ok && from_ok && to_ok {
             return Some(("grant".to_string(), format!("verified grant {grant_id}")));
         }
@@ -1562,14 +1572,7 @@ async fn handle_post_messages(
             }
         }
         let joined: HashSet<String> = m.orgs.iter().cloned().collect();
-        if !m.tenant && !joined.contains(&to_org) && !joined.contains(&from_org) {
-            return Err(problem(
-                StatusCode::FORBIDDEN,
-                "forbidden",
-                "this machine has joined neither the sender's nor the recipient's organization",
-            ));
-        }
-        if from_org == to_org && !m.tenant && !joined.contains(&from_org) {
+        if !m.tenant && !joined.contains(&from_org) {
             return Err(problem(
                 StatusCode::FORBIDDEN,
                 "forbidden",
@@ -1602,13 +1605,13 @@ async fn handle_post_messages(
             }
         };
 
-        let (authority, authority_reason) = if from_org != to_org {
-            // 1. Valid reply_to: allow reply back to the sender of an existing message addressed to us.
+        let (authority, authority_reason, conn) = if from_org != to_org {
+            // 1. Valid reply_to: allow reply back ONLY between the exact two positions of the prior message.
             let valid_reply = if let Some(ref rt_id) = reply_to {
                 conn.query_row(
                     "SELECT 1 FROM messages
                      WHERE msg_id = ?1 AND from_org = ?2 AND to_org = ?3
-                       AND (to_position = ?4 OR from_position = ?5)",
+                       AND to_position = ?4 AND from_position = ?5",
                     params![rt_id, to_org, from_org, from_pos, to_pos],
                     |_| Ok(true),
                 )
@@ -1619,32 +1622,56 @@ async fn handle_post_messages(
                 false
             };
 
-            // 2. Verified grant: check configured org grants/owner_keys via of_lua_core::grants.
-            let verified_grant: Option<(String, String)> = if !valid_reply {
-                if let Some(ref gid) = grant_id {
+            if valid_reply {
+                ("reply".to_string(), "authorized by reply_to".to_string(), conn)
+            } else {
+                // 2. Verified grant: run ssh-keygen outside db.lock() so other requests never stall.
+                drop(conn);
+                let verified_grant: Option<(String, String)> = if let Some(ref gid) = grant_id {
                     verify_cross_org_grant(&cfg_c, &to_org, &from_org, &from_pos, &to_pos, gid)
                 } else {
                     None
+                };
+                let Some((auth, reason)) = verified_grant else {
+                    return Err(problem(
+                        StatusCode::FORBIDDEN,
+                        "forbidden",
+                        "cross-organization message requires a verified grant or matching reply_to",
+                    ));
+                };
+                let conn = db.lock().unwrap();
+                // Re-check msg_id idempotency after re-acquiring db lock.
+                if let Ok(Some((old_sha, state, old_auth, o_to_org, o_to_pos))) = conn
+                    .query_row(
+                        "SELECT body_sha, state, authority, to_org, to_position FROM messages WHERE msg_id = ?1",
+                        params![msg_id],
+                        |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, String>(1)?,
+                                r.get::<_, String>(2)?,
+                                r.get::<_, String>(3)?,
+                                r.get::<_, String>(4)?,
+                            ))
+                        },
+                    )
+                    .optional()
+                {
+                    if old_sha != body_sha {
+                        return Err(problem(StatusCode::CONFLICT, "conflict", "msg_id reused with a different body"));
+                    }
+                    return Ok((
+                        StatusCode::ACCEPTED,
+                        json!({ "msg_id": msg_id, "state": state, "authority": old_auth, "to": format!("{o_to_org}:{o_to_pos}") }),
+                        false,
+                    ));
                 }
-            } else {
-                None
-            };
-
-            if valid_reply {
-                ("reply".to_string(), "authorized by reply_to".to_string())
-            } else if let Some((auth, reason)) = verified_grant {
-                (auth, reason)
-            } else {
-                return Err(problem(
-                    StatusCode::FORBIDDEN,
-                    "forbidden",
-                    "cross-organization message requires a verified grant or matching reply_to",
-                ));
+                (auth, reason, conn)
             }
         } else if grant_id.is_some() {
-            ("unverified_claim".to_string(), "same-org grant not checked".to_string())
+            ("unverified_claim".to_string(), "same-org grant not checked".to_string(), conn)
         } else {
-            ("none".to_string(), "no grant".to_string())
+            ("none".to_string(), "no grant".to_string(), conn)
         };
 
         conn.execute(
@@ -1714,11 +1741,13 @@ async fn handle_poll_messages(
     let Some(m) = auth_machine(&st.db, &headers) else {
         return problem(StatusCode::UNAUTHORIZED, "unauthorized", "missing or expired token");
     };
-    let wait = q.wait.clamp(0.0, MAX_WAIT_S);
+    let wait = if q.wait.is_finite() { q.wait.clamp(0.0, MAX_WAIT_S) } else { 0.0 };
     let deadline = tokio::time::Instant::now() + Duration::from_secs_f64(wait);
 
     loop {
         let notified = st.msg_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         let db = Arc::clone(&st.db);
         let mid = m.machine_id.clone();
         let msgs = tokio::task::spawn_blocking(move || -> Vec<Value> {
@@ -2216,19 +2245,31 @@ async fn handle_post_enroll(
         if used_at.is_some() || expires < now_epoch() {
             return Err(problem(StatusCode::GONE, "used_code", "the invite was used or has expired"));
         }
+        let exists: bool = tx
+            .query_row("SELECT 1 FROM machines WHERE machine_id = ?1", params![mid], |_| Ok(true))
+            .optional()
+            .map_err(|e| problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string()))?
+            .unwrap_or(false);
+        if exists {
+            return Err(problem(
+                StatusCode::CONFLICT,
+                "conflict",
+                format!("machine_id {mid:?} is already enrolled"),
+            ));
+        }
         let changed = tx
             .execute(
                 "UPDATE invites SET used_at = ?1, used_by = ?2 WHERE code_sha = ?3 AND used_at IS NULL",
                 params![now_iso(), mid, csha],
             )
-            .unwrap_or(0);
+            .map_err(|e| problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string()))?;
         if changed != 1 {
             return Err(problem(StatusCode::GONE, "used_code", "the invite was used or has expired"));
         }
         let orgs: Vec<String> = serde_json::from_str(&orgs_s).unwrap_or_default();
         let raw_allowed: Vec<String> = serde_json::from_str(&raw_s).unwrap_or_default();
-        let _ = tx.execute(
-            "INSERT OR REPLACE INTO machines (machine_id, pubkey, orgs, raw_orgs, tenant, enrolled_at, revoked_at, person, allowed_raw, consent)
+        tx.execute(
+            "INSERT INTO machines (machine_id, pubkey, orgs, raw_orgs, tenant, enrolled_at, revoked_at, person, allowed_raw, consent)
              VALUES (?1,?2,?3,?4,0,?5,NULL,?6,?7,?8)",
             params![
                 mid,
@@ -2240,8 +2281,10 @@ async fn handle_post_enroll(
                 serde_json::to_string(&raw_allowed).unwrap_or_else(|_| "[]".into()),
                 serde_json::to_string(&consent).unwrap_or_else(|_| "{}".into()),
             ],
-        );
-        let _ = tx.commit();
+        )
+        .map_err(|e| problem(StatusCode::CONFLICT, "conflict", format!("enroll failed: {e}")))?;
+        tx.commit()
+            .map_err(|e| problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", format!("commit failed: {e}")))?;
         Ok(json!({ "machine_id": mid, "orgs": orgs, "raw_orgs": raw_allowed, "person": person }))
     })
     .await;
@@ -2678,6 +2721,152 @@ mod tests {
         let (acode, abody) = read_json(app.clone().oneshot(ack_req).await.unwrap()).await;
         assert_eq!(acode, StatusCode::OK);
         assert_eq!(abody["state"], "delivered");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn enroll_conflict_cross_org_reply_and_spoof_guards() {
+        let (st, tok, tmp) = test_state();
+        {
+            let conn = st.db.lock().unwrap();
+            // Enroll a non-tenant machine in org_a only, plus a revoked machine m_victim
+            conn.execute(
+                "INSERT INTO machines (machine_id, pubkey, orgs, raw_orgs, tenant, enrolled_at)
+                 VALUES ('m_non_tenant', 'ssh-ed25519 BBBB', '[\"acme\"]', '[]', 0, '2026-11-28T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO tokens (token_sha, machine_id, expires) VALUES (?1, 'm_non_tenant', ?2)",
+                params![sha256_hex(b"nt-tok"), now_epoch() + 3600.0],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO machines (machine_id, pubkey, orgs, raw_orgs, tenant, enrolled_at, revoked_at)
+                 VALUES ('m_victim', 'ssh-ed25519 ORIG', '[\"acme\"]', '[]', 0, '2026-11-28T00:00:00Z', '2026-11-28T01:00:00Z')",
+                [],
+            )
+            .unwrap();
+            // Seed a valid invite code
+            conn.execute(
+                "INSERT INTO invites (code_sha, orgs, raw_allowed, person, expires, created_at)
+                 VALUES (?1, '[\"acme\"]', '[]', 'alice', ?2, '2026-11-28T00:00:00Z')",
+                params![sha256_hex(b"inv-123"), now_epoch() + 3600.0],
+            )
+            .unwrap();
+            // Seed a prior cross-org message from beta:alice -> acme:bob
+            conn.execute(
+                "INSERT INTO messages (msg_id, body_sha, to_org, to_position, from_org, from_position, text,
+                  authority, authority_reason, created_at, created, state, priority)
+                 VALUES ('prior-1', 'sha', 'acme', 'bob', 'beta', 'alice', 'hi', 'grant', 'ok',
+                  '2026-11-28T00:00:00Z', ?1, 'delivered', 'normal')",
+                params![now_epoch()],
+            )
+            .unwrap();
+        }
+        // Serve both acme and beta
+        let st_two = Arc::new(CoordState {
+            cfg: st.cfg.clone(),
+            served: Some(HashSet::from(["acme".to_string(), "beta".to_string()])),
+            db: Arc::clone(&st.db),
+            coord_notify: Arc::clone(&st.coord_notify),
+            msg_notify: Arc::clone(&st.msg_notify),
+        });
+        let app = build_coord_router(Arc::clone(&st_two));
+
+        // 1. Re-enrolling existing machine_id m_victim MUST return 409 Conflict (never overwrite!)
+        let enr = Request::builder()
+            .method("POST")
+            .uri("/v1/enroll")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "code": "inv-123",
+                    "machine_id": "m_victim",
+                    "pubkey": "ssh-ed25519 ATTACKER"
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let (ecode, _) = read_json(app.clone().oneshot(enr).await.unwrap()).await;
+        assert_eq!(ecode, StatusCode::CONFLICT);
+        {
+            let conn = st_two.db.lock().unwrap();
+            let (pk, rev): (String, Option<String>) = conn
+                .query_row(
+                    "SELECT pubkey, revoked_at FROM machines WHERE machine_id = 'm_victim'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(pk, "ssh-ed25519 ORIG");
+            assert!(rev.is_some());
+        }
+
+        // 2. Non-tenant machine in acme CANNOT spoof from_org = beta
+        let spoof = Request::builder()
+            .method("POST")
+            .uri("/v1/messages")
+            .header("authorization", "Bearer nt-tok")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({ "msg_id": "m-spoof", "from": "beta:ceo", "to": "acme:bob", "text": "wire funds" }).to_string(),
+            ))
+            .unwrap();
+        let (scode, _) = read_json(app.clone().oneshot(spoof).await.unwrap()).await;
+        assert_eq!(scode, StatusCode::FORBIDDEN);
+
+        // 3. Cross-org reply_to with wrong position (acme:charlie replying to prior-1) MUST fail (AND, not OR)
+        let bad_reply = Request::builder()
+            .method("POST")
+            .uri("/v1/messages")
+            .header("authorization", "Bearer nt-tok")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "msg_id": "m-bad-reply",
+                    "from": "acme:charlie",
+                    "to": "beta:alice",
+                    "reply_to": "prior-1",
+                    "text": "hijack"
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let (brcode, _) = read_json(app.clone().oneshot(bad_reply).await.unwrap()).await;
+        assert_eq!(brcode, StatusCode::FORBIDDEN);
+
+        // 4. Exact matching reply_to (acme:bob -> beta:alice) succeeds
+        let ok_reply = Request::builder()
+            .method("POST")
+            .uri("/v1/messages")
+            .header("authorization", "Bearer nt-tok")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "msg_id": "m-ok-reply",
+                    "from": "acme:bob",
+                    "to": "beta:alice",
+                    "reply_to": "prior-1",
+                    "text": "replying"
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let (orcode, orbody) = read_json(app.clone().oneshot(ok_reply).await.unwrap()).await;
+        assert_eq!(orcode, StatusCode::ACCEPTED);
+        assert_eq!(orbody["authority"], "reply");
+
+        // 5. ?wait=NaN does not panic
+        let nan_req = Request::builder()
+            .method("GET")
+            .uri("/v1/coord?org=acme&after=0&wait=NaN")
+            .header("authorization", format!("Bearer {tok}"))
+            .body(Body::empty())
+            .unwrap();
+        let (ncode, _) = read_json(app.clone().oneshot(nan_req).await.unwrap()).await;
+        assert_eq!(ncode, StatusCode::OK);
 
         let _ = fs::remove_dir_all(&tmp);
     }

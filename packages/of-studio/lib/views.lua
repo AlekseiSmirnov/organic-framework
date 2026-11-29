@@ -12,9 +12,12 @@ function M.build_board(data, views_cfg, settings)
 
   local panels = views_cfg.panels or M.DEFAULT_PANELS
   local max_cards = settings.max_cards or 100
+  local OPEN_STATES = { open = true, escalated = true, claimed = true }
   local open_asks = {}
   for _, a in ipairs(data.asks or {}) do
-    if a.state_class ~= "closed" then
+    local is_open = (a.state ~= nil and OPEN_STATES[a.state])
+      or (a.state == nil and a.state_class ~= "closed")
+    if is_open then
       open_asks[#open_asks + 1] = a
     end
   end
@@ -22,7 +25,7 @@ function M.build_board(data, views_cfg, settings)
     local ra = URGENCY_RANK[a.blocking and "blocking" or (a.urgency or "normal")] or 3
     local rb = URGENCY_RANK[b.blocking and "blocking" or (b.urgency or "normal")] or 3
     if ra ~= rb then return ra < rb end
-    return (a.created_at or "") < (b.created_at or "")
+    return (a.ts or a.created_at or "") < (b.ts or b.created_at or "")
   end)
   if #open_asks > max_cards then
     local trimmed = {}

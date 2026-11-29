@@ -474,11 +474,29 @@ class Client:
                              i + 1)
 
     def token(self, refresh=False):
+        import stat
         import tempfile
+
+        def _safe_fb_dir():
+            d = os.path.join(tempfile.gettempdir(), f"of-state-{os.getuid()}")
+            if os.path.lexists(d):
+                st = os.lstat(d)
+                if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode) or st.st_uid != os.getuid():
+                    return None
+                if (st.st_mode & 0o077) != 0:
+                    os.chmod(d, 0o700)
+                return d
+            os.makedirs(d, mode=0o700, exist_ok=True)
+            st = os.lstat(d)
+            if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode) or st.st_uid != os.getuid():
+                return None
+            return d
+
         fb_dir = fb_path = None
         try:
-            fb_dir = os.path.join(tempfile.gettempdir(), f"of-state-{os.getuid()}")
-            fb_path = os.path.join(fb_dir, os.path.basename(self.token_path))
+            fb_dir = _safe_fb_dir()
+            if fb_dir:
+                fb_path = os.path.join(fb_dir, os.path.basename(self.token_path))
         except OSError:
             pass
         if not refresh:
@@ -486,6 +504,9 @@ class Client:
                 if not p:
                     continue
                 try:
+                    st = os.lstat(p)
+                    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+                        continue
                     with open(p) as fh:
                         t = json.load(fh)
                     if t["expires"] - time.time() > 60:
@@ -501,10 +522,23 @@ class Client:
             if not p:
                 continue
             try:
-                if p == fb_path and fb_dir:
-                    os.makedirs(fb_dir, mode=0o700, exist_ok=True)
-                with open(os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as fh:
-                    json.dump(tok, fh)
+                parent = os.path.dirname(p)
+                if p == fb_path:
+                    parent = _safe_fb_dir()
+                    if not parent:
+                        continue
+                fd, tmp = tempfile.mkstemp(dir=parent, prefix=".server-token.")
+                try:
+                    os.chmod(tmp, 0o600)
+                    with os.fdopen(fd, "w") as fh:
+                        json.dump(tok, fh)
+                    os.replace(tmp, p)
+                finally:
+                    if os.path.exists(tmp):
+                        try:
+                            os.unlink(tmp)
+                        except OSError:
+                            pass
                 break
             except OSError:
                 continue

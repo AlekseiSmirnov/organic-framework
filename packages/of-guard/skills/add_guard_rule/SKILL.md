@@ -1,6 +1,6 @@
 ---
 name: of-add-guard-rule
-description: Add or update a protective rule in Organic Framework's security/rules.lua (deny_read, deny_write, deny_commands, allowed_positions), re-lock Benchfile.lock, and verify both allow and deny behavior with of-hook-rs. Use whenever locking down a new credential path, CLI command, or position boundary.
+description: Add or update a protective rule in Organic Framework's security/rules.lua (deny_read, deny_write, command_rules, allowed_positions), re-lock Benchfile.lock, and verify both allow and deny behavior with of-hook-rs. Use whenever locking down a new credential path, CLI command, or position boundary.
 ---
 
 # Add a Guard Rule (`add_guard_rule`)
@@ -13,7 +13,7 @@ Guard rules live declaratively in `<org>/security/rules.lua` and are enforced fa
   - `"~/.config/<org>/**"`
   - `"~/.codex/auth.json"`, `"~/.codex/.credentials.json"`, `"~/.codex/secrets/**"`
   - `"~/.local/state/of/doors/mcp/**"`
-- **Dangerous command patterns**: add `{ id = "<RULE-ID>", cmd = "<bin>", pattern = "<lua-pattern>", reason = "..." }` to `deny_commands`.
+- **Dangerous command patterns**: add `{ id = "<RULE-ID>", cmd = "<bin>", pattern = "<lua-pattern>", reason = "..." }` to `command_rules`.
 - **Position-scoped CLI allowlists**: add `{ id = "<ORG>-CLI-<TOOL>", cmd = "<bin>", allowed_positions = { ... }, reason = "..." }`.
 
 ## 2. Rules for Writing Safe Guards

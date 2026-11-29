@@ -24,15 +24,38 @@ local function get_access_config(ctx)
   return {}
 end
 
-local function has_grant(grants, position, grant_id)
+local function grant_matches_position(g, position)
+  if type(g.subject) == "string" and g.subject ~= "" then
+    return g.subject == position or g.subject == "*"
+  end
+  if type(g.positions) == "table" and #g.positions > 0 then
+    for _, p in ipairs(g.positions) do
+      if p == position or p == "*" then return true end
+    end
+    return false
+  end
+  local gpos = g.position or g.to or g.holder
+  if type(gpos) == "string" and gpos ~= "" then
+    return gpos == position or gpos == "*"
+  end
+  return false
+end
+
+local function has_grant(grants, position, grant_id, now_iso)
   if not grant_id or grant_id == "" then return true end
   if type(grants) ~= "table" then return false end
   for _, g in ipairs(grants) do
     if type(g) == "table" then
-      local gpos = g.position or g.to or g.holder
-      local gid = g.id or g.grant_id or g.scope
-      if (gpos == position or gpos == "*") and (gid == grant_id or g.system == grant_id) then
-        return true
+      local revoked = g.revoked ~= nil and g.revoked ~= false and g.revoked ~= ""
+      local expired = type(g.expires) == "string" and g.expires ~= ""
+        and type(now_iso) == "string" and now_iso ~= "" and g.expires <= now_iso
+      local is_deny = g.effect == "deny"
+      if not revoked and not expired and not is_deny and grant_matches_position(g, position) then
+        local gid = g.id or g.grant_id
+        local gscope = type(g.scope) == "string" and g.scope or nil
+        if gid == grant_id or g.system == grant_id or gscope == grant_id then
+          return true
+        end
       end
     end
   end
@@ -53,6 +76,7 @@ function M.door_plan(ctx)
   local doors = cfg.doors or {}
   local state_dir = (ctx and ctx.state_dir) or "~/.local/state/of"
   local grants = (ctx and ctx.grants) or {}
+  local now_iso = (ctx and ctx.now_iso) or ""
 
   local http_proxies = {}
   local token_doors = {}
@@ -77,7 +101,7 @@ function M.door_plan(ctx)
           if type(p) == "table" then
             local allowed_ids = {}
             for _, pos in ipairs(p.positions or {}) do
-              if has_grant(grants, pos, p.require_grant) then
+              if has_grant(grants, pos, p.require_grant, now_iso) then
                 allowed_ids[#allowed_ids + 1] = pos
               end
             end
@@ -110,7 +134,7 @@ function M.door_plan(ctx)
         end
         local allowed_ids = {}
         for _, pos in ipairs(d.positions or d.identities or {}) do
-          if has_grant(grants, pos, d.require_grant) then
+          if has_grant(grants, pos, d.require_grant, now_iso) then
             allowed_ids[#allowed_ids + 1] = pos
           end
         end
@@ -139,7 +163,7 @@ function M.door_plan(ctx)
           if type(p) == "table" then
             local allowed_ids = {}
             for _, pos in ipairs(p.positions or {}) do
-              if has_grant(grants, pos, p.require_grant) then
+              if has_grant(grants, pos, p.require_grant, now_iso) then
                 allowed_ids[#allowed_ids + 1] = pos
               end
             end
@@ -168,11 +192,11 @@ function M.door_plan(ctx)
           local p = d.profiles[pk]
           if type(p) == "table" then
             local allowed_ids = {}
-            if p.default == true or d.default_profile == pk then
+            if (p.default == true or d.default_profile == pk) and (not p.require_grant or p.require_grant == "") then
               allowed_ids[#allowed_ids + 1] = "default"
             end
             for _, pos in ipairs(p.positions or {}) do
-              if has_grant(grants, pos, p.require_grant) then
+              if has_grant(grants, pos, p.require_grant, now_iso) then
                 allowed_ids[#allowed_ids + 1] = pos
               end
             end
@@ -213,23 +237,34 @@ function M.resolve_position(ctx)
   local position = (ctx and ctx.position) or "default"
   local state_dir = (ctx and ctx.state_dir) or "~/.local/state/of"
   local grants = (ctx and ctx.grants) or {}
+  local now_iso = (ctx and ctx.now_iso) or ""
 
   local env = {}
   local mcps = {}
   local profiles = {}
 
-  for name, d in pairs(doors) do
+  local door_names = {}
+  for k in pairs(doors) do door_names[#door_names + 1] = k end
+  table.sort(door_names)
+
+  for _, name in ipairs(door_names) do
+    local d = doors[name]
     if type(d) == "table" then
+      local pnames = {}
+      for pk in pairs(d.profiles or {}) do pnames[#pnames + 1] = pk end
+      table.sort(pnames)
+
       if d.kind == "kube" or d.kind == "http_proxy" then
         local chosen = nil
         local matched_identity = nil
         local fallback_profile = d.default_profile
-        for pk, p in pairs(d.profiles or {}) do
+        for _, pk in ipairs(pnames) do
+          local p = d.profiles[pk]
           if type(p) == "table" then
             if p.default == true and not fallback_profile then
               fallback_profile = pk
             end
-            if list_contains(p.positions, position) and has_grant(grants, position, p.require_grant) then
+            if list_contains(p.positions, position) and has_grant(grants, position, p.require_grant, now_iso) then
               chosen = pk
               matched_identity = position
               break
@@ -237,8 +272,11 @@ function M.resolve_position(ctx)
           end
         end
         if not chosen and fallback_profile then
-          chosen = fallback_profile
-          matched_identity = "default"
+          local fp = d.profiles and d.profiles[fallback_profile]
+          if type(fp) ~= "table" or has_grant(grants, position, fp.require_grant, now_iso) then
+            chosen = fallback_profile
+            matched_identity = "default"
+          end
         end
         if chosen and matched_identity then
           local emit_dir = d.emit_client_configs_dir or (state_dir .. "/doors/" .. name)
@@ -256,12 +294,13 @@ function M.resolve_position(ctx)
         local chosen = nil
         local matched_identity = nil
         local fallback_profile = d.default_profile
-        for pk, p in pairs(d.profiles or {}) do
+        for _, pk in ipairs(pnames) do
+          local p = d.profiles[pk]
           if type(p) == "table" then
             if p.default == true and not fallback_profile then
               fallback_profile = pk
             end
-            if list_contains(p.positions, position) and has_grant(grants, position, p.require_grant) then
+            if list_contains(p.positions, position) and has_grant(grants, position, p.require_grant, now_iso) then
               chosen = pk
               matched_identity = position
               break
@@ -269,8 +308,11 @@ function M.resolve_position(ctx)
           end
         end
         if not chosen and fallback_profile then
-          chosen = fallback_profile
-          matched_identity = "default"
+          local fp = d.profiles and d.profiles[fallback_profile]
+          if type(fp) ~= "table" or has_grant(grants, position, fp.require_grant, now_iso) then
+            chosen = fallback_profile
+            matched_identity = "default"
+          end
         end
         if chosen and matched_identity then
           local emit_dir = d.emit_tokens_dir or (state_dir .. "/doors/mcp/" .. name)
@@ -279,8 +321,9 @@ function M.resolve_position(ctx)
           mcps[mname] = { url_file = emit_dir .. "/" .. matched_identity .. ".url", mode = chosen }
         end
       elseif d.kind == "ssh_door" or d.kind == "exec_door" then
-        for pk, p in pairs(d.profiles or {}) do
-          if type(p) == "table" and list_contains(p.positions, position) and has_grant(grants, position, p.require_grant) then
+        for _, pk in ipairs(pnames) do
+          local p = d.profiles[pk]
+          if type(p) == "table" and list_contains(p.positions, position) and has_grant(grants, position, p.require_grant, now_iso) then
             local host_names = {}
             for hname in pairs(p.hosts or {}) do host_names[#host_names + 1] = hname end
             table.sort(host_names)
@@ -290,8 +333,9 @@ function M.resolve_position(ctx)
         end
       elseif d.kind == "slack_door" then
         local matched = {}
-        for pk, p in pairs(d.profiles or {}) do
-          if type(p) == "table" and list_contains(p.positions, position) and has_grant(grants, position, p.require_grant) then
+        for _, pk in ipairs(pnames) do
+          local p = d.profiles[pk]
+          if type(p) == "table" and list_contains(p.positions, position) and has_grant(grants, position, p.require_grant, now_iso) then
             matched[#matched + 1] = {
               profile = pk,
               channels = p.channels or {},
@@ -331,6 +375,7 @@ function M.resolve_all_positions(ctx)
         configs = ctx.configs,
         state_dir = ctx.state_dir,
         grants = ctx.grants,
+        now_iso = ctx.now_iso,
         position = pos,
       })
     end
@@ -359,6 +404,8 @@ function M.render_host(ctx)
       add_prot(d.token_path)
       add_prot(d.read_token_path)
       add_prot(d.write_token_path)
+      add_prot(d.oauth_file)
+      add_prot(d.bearer_token_file)
       for _, p in pairs(d.profiles or {}) do
         if type(p) == "table" then
           add_prot(p.source_client_config or p.kubeconfig)

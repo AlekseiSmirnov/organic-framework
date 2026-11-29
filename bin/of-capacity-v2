@@ -16,6 +16,8 @@ import glob
 import json
 import os
 import re
+import select
+import shlex
 import shutil
 import subprocess
 import sys
@@ -422,8 +424,8 @@ def cmd_move_codex(args) -> int:
         "skills_link": os.path.join(dst_home, "skills"),
         "dry_run": not args.apply,
         "resume_command": (
-            f"CODEX_HOME={dst_home} codex resume {thread_id} -C {args.cwd or project} "
-            f"-p of-pos-{args.position} --no-alt-screen"
+            f"CODEX_HOME={shlex.quote(dst_home)} codex resume {shlex.quote(thread_id)} "
+            f"-C {shlex.quote(args.cwd or project)} -p {shlex.quote(f'of-pos-{args.position}')} --no-alt-screen"
         ),
     }
 
@@ -601,7 +603,7 @@ def codex_native_import(staged_path: str, cwd: str, title: str, codex_home: str)
         ["codex", "app-server", "--listen", "stdio://"],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
         text=True,
         bufsize=1,
         env=env,
@@ -610,6 +612,15 @@ def codex_native_import(staged_path: str, cwd: str, title: str, codex_home: str)
         def send(obj):
             proc.stdin.write(json.dumps(obj) + "\n")
             proc.stdin.flush()
+
+        def read_line_before(deadline_ts):
+            rem = deadline_ts - time.monotonic()
+            if rem <= 0:
+                return None
+            ready, _, _ = select.select([proc.stdout], [], [], rem)
+            if not ready:
+                return None
+            return proc.stdout.readline()
 
         send({
             "jsonrpc": "2.0",
@@ -621,8 +632,11 @@ def codex_native_import(staged_path: str, cwd: str, title: str, codex_home: str)
             },
         })
         deadline = time.monotonic() + 30
+        init_ok = False
         while time.monotonic() < deadline:
-            line = proc.stdout.readline()
+            line = read_line_before(deadline)
+            if line is None:
+                raise RuntimeError("timed out waiting for codex app-server initialize")
             if not line:
                 raise RuntimeError("codex app-server exited during initialize")
             try:
@@ -632,7 +646,10 @@ def codex_native_import(staged_path: str, cwd: str, title: str, codex_home: str)
             if m.get("id") == 1:
                 if "error" in m:
                     raise RuntimeError(f"initialize error: {m['error']}")
+                init_ok = True
                 break
+        if not init_ok:
+            raise RuntimeError("timed out waiting for codex app-server initialize")
 
         send({"jsonrpc": "2.0", "method": "initialized", "params": {}})
         send({
@@ -653,7 +670,7 @@ def codex_native_import(staged_path: str, cwd: str, title: str, codex_home: str)
         completed = None
         deadline = time.monotonic() + 90
         while time.monotonic() < deadline:
-            line = proc.stdout.readline()
+            line = read_line_before(deadline)
             if not line:
                 break
             try:
@@ -712,10 +729,16 @@ def cmd_carry_to_codex(args) -> int:
             if not os.path.isfile(sync_bin):
                 sync_bin = shutil.which("of-sync-profiles") or ""
             if sync_bin:
-                subprocess.run(
-                    [sync_bin, "--project", project, "--out-dir", dst_home, "--position", args.position],
-                    check=False,
-                )
+                sync_cmd = [
+                    sync_bin, "--project", project, "--out-dir", dst_home,
+                    "--state-dir", os.path.abspath(expand_home(args.state_dir)),
+                    "--position", args.position,
+                ]
+                if args.of_rs:
+                    sync_cmd.extend(["--of-rs", args.of_rs])
+                sp = subprocess.run(sync_cmd, capture_output=True, text=True, check=False)
+                if sp.returncode != 0:
+                    res["profile_sync_warning"] = (sp.stderr or sp.stdout).strip()
         print(json.dumps(res, indent=2))
     return 0
 

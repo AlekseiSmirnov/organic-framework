@@ -849,20 +849,25 @@ async fn exchange_jwt_for_token(spec: &TokenDoorSpec) -> Result<String> {
 
     let tls = build_webpki_tls_connector();
     let sni = parse_server_name(&spec.exchange_host)?;
-    let tcp = TcpStream::connect((spec.exchange_host.as_str(), spec.exchange_port)).await?;
-    let mut stream = tls.connect(sni, tcp).await?;
+    let raw = tokio::time::timeout(Duration::from_secs(30), async {
+        let tcp = TcpStream::connect((spec.exchange_host.as_str(), spec.exchange_port)).await?;
+        let mut stream = tls.connect(sni, tcp).await?;
 
-    let mut extra = String::new();
-    for (k, v) in &spec.extra_headers {
-        extra.push_str(&format!("{k}: {v}\r\n"));
-    }
-    let req = format!(
-        "POST {} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\n{}User-Agent: of-supervisor-doors/1.0\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}",
-        spec.exchange_path, spec.exchange_host, jwt, extra
-    );
-    stream.write_all(req.as_bytes()).await?;
-    let mut raw = Vec::new();
-    stream.read_to_end(&mut raw).await?;
+        let mut extra = String::new();
+        for (k, v) in &spec.extra_headers {
+            extra.push_str(&format!("{k}: {v}\r\n"));
+        }
+        let req = format!(
+            "POST {} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\n{}User-Agent: of-supervisor-doors/1.0\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}",
+            spec.exchange_path, spec.exchange_host, jwt, extra
+        );
+        stream.write_all(req.as_bytes()).await?;
+        let mut buf = Vec::new();
+        stream.read_to_end(&mut buf).await?;
+        Ok::<Vec<u8>, anyhow::Error>(buf)
+    })
+    .await
+    .map_err(|_| anyhow!("token exchange timed out after 30s"))??;
 
     let sep = raw
         .windows(4)
@@ -997,6 +1002,7 @@ async fn run_scoped_remote_exec(
     cmd.env("SSH_AUTH_SOCK", "")
         .env("OF_AUTOMATION", "1")
         .args([
+            "-F", "/dev/null",
             "-o", "BatchMode=yes",
             "-o", "IdentityAgent=none",
             "-o", "IdentitiesOnly=yes",
@@ -1012,7 +1018,8 @@ async fn run_scoped_remote_exec(
         .arg(remote_cmd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
 
     let res = tokio::time::timeout(Duration::from_secs(timeout_s), cmd.output()).await;
     let (exit_code, stdout, stderr, err_opt) = match res {
@@ -1087,6 +1094,7 @@ async fn run_scoped_remote_stream(
     cmd.env("SSH_AUTH_SOCK", "")
         .env("OF_AUTOMATION", "1")
         .args([
+            "-F", "/dev/null",
             "-T",
             "-o", "BatchMode=yes",
             "-o", "IdentityAgent=none",
@@ -1549,7 +1557,7 @@ fn filter_mcp_tools_list_body(body: &[u8], content_type: &str, allow: &[String],
     if allow.is_empty() && deny.is_empty() {
         return None;
     }
-    let filter_val = |v: &mut Value| -> bool {
+    let filter_obj = |v: &mut Value| -> bool {
         if let Some(tools) = v.pointer_mut("/result/tools").and_then(|t| t.as_array_mut()) {
             tools.retain(|item| {
                 item.get("name")
@@ -1561,12 +1569,26 @@ fn filter_mcp_tools_list_body(body: &[u8], content_type: &str, allow: &[String],
         }
         false
     };
+    let filter_val = |v: &mut Value| -> bool {
+        if let Some(arr) = v.as_array_mut() {
+            let mut any = false;
+            for item in arr.iter_mut() {
+                if filter_obj(item) {
+                    any = true;
+                }
+            }
+            any
+        } else {
+            filter_obj(v)
+        }
+    };
     if content_type.to_ascii_lowercase().contains("text/event-stream") {
         let raw = std::str::from_utf8(body).ok()?;
         let mut changed = false;
         let mut out_lines = Vec::new();
         for line in raw.lines() {
-            if let Some(data_str) = line.strip_prefix("data: ") {
+            if let Some(rest) = line.strip_prefix("data:") {
+                let data_str = rest.strip_prefix(' ').unwrap_or(rest);
                 if let Ok(mut v) = serde_json::from_str::<Value>(data_str) {
                     if filter_val(&mut v) {
                         changed = true;
@@ -1589,6 +1611,66 @@ fn filter_mcp_tools_list_body(body: &[u8], content_type: &str, allow: &[String],
         return serde_json::to_vec(&val).ok();
     }
     None
+}
+
+enum McpPostDecision {
+    Allow {
+        rpc_method: String,
+        rpc_tool: String,
+        has_tools_list: bool,
+    },
+    DenyTool {
+        rpc_id: Value,
+        tool: String,
+    },
+    BadRequest(String),
+}
+
+fn inspect_mcp_post_body(body: &[u8], allow_tools: &[String], deny_tools: &[String]) -> McpPostDecision {
+    let val: Value = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(e) => return McpPostDecision::BadRequest(format!("invalid JSON-RPC body: {e}")),
+    };
+    let items: Vec<&Value> = match &val {
+        Value::Object(_) => vec![&val],
+        Value::Array(arr) if !arr.is_empty() => arr.iter().collect(),
+        _ => return McpPostDecision::BadRequest("JSON-RPC body must be an object or non-empty array".into()),
+    };
+    let mut first_method = String::new();
+    let mut first_tool = String::new();
+    let mut has_tools_list = false;
+    for item in items {
+        let Some(obj) = item.as_object() else {
+            return McpPostDecision::BadRequest("JSON-RPC batch element must be an object".into());
+        };
+        let m = obj.get("method").and_then(|x| x.as_str()).unwrap_or("");
+        if first_method.is_empty() && !m.is_empty() {
+            first_method = m.to_string();
+        }
+        if m == "tools/list" {
+            has_tools_list = true;
+        }
+        if m == "tools/call" {
+            let tool = item
+                .pointer("/params/name")
+                .and_then(|n| n.as_str())
+                .unwrap_or("");
+            if first_tool.is_empty() && !tool.is_empty() {
+                first_tool = tool.to_string();
+            }
+            if !mcp_tool_allowed(tool, allow_tools, deny_tools) {
+                return McpPostDecision::DenyTool {
+                    rpc_id: obj.get("id").cloned().unwrap_or(Value::Null),
+                    tool: tool.to_string(),
+                };
+            }
+        }
+    }
+    McpPostDecision::Allow {
+        rpc_method: first_method,
+        rpc_tool: first_tool,
+        has_tools_list,
+    }
 }
 
 struct ParsedUrl {
@@ -1690,43 +1772,49 @@ async fn open_upstream_http(
     }
     head.push_str("\r\n");
 
-    let tcp = TcpStream::connect((parsed.host.as_str(), parsed.port)).await?;
-    let mut boxed: Box<dyn tokio::io::AsyncRead + Unpin + Send> = if parsed.is_https {
-        let tls = build_webpki_tls_connector();
-        let sni = parse_server_name(&parsed.host)?;
-        let mut s = tls.connect(sni, tcp).await?;
-        s.write_all(head.as_bytes()).await?;
-        if !body.is_empty() {
-            s.write_all(body).await?;
-        }
-        s.flush().await?;
-        Box::new(s)
-    } else {
-        let mut s = tcp;
-        s.write_all(head.as_bytes()).await?;
-        if !body.is_empty() {
-            s.write_all(body).await?;
-        }
-        s.flush().await?;
-        Box::new(s)
-    };
+    let (mut boxed, buf, sep) = tokio::time::timeout(Duration::from_secs(30), async {
+        let tcp = TcpStream::connect((parsed.host.as_str(), parsed.port)).await?;
+        let mut boxed: Box<dyn tokio::io::AsyncRead + Unpin + Send> = if parsed.is_https {
+            let tls = build_webpki_tls_connector();
+            let sni = parse_server_name(&parsed.host)?;
+            let mut s = tls.connect(sni, tcp).await?;
+            s.write_all(head.as_bytes()).await?;
+            if !body.is_empty() {
+                s.write_all(body).await?;
+            }
+            s.flush().await?;
+            Box::new(s)
+        } else {
+            let mut s = tcp;
+            s.write_all(head.as_bytes()).await?;
+            if !body.is_empty() {
+                s.write_all(body).await?;
+            }
+            s.flush().await?;
+            Box::new(s)
+        };
 
-    // Read ONLY up to the HTTP response header boundary (\r\n\r\n) so SSE streams stay live.
-    let mut buf = Vec::with_capacity(4096);
-    let mut tmp = [0u8; 4096];
-    let sep = loop {
-        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            break pos;
-        }
-        if buf.len() > 64 * 1024 {
-            return Err(anyhow!("upstream HTTP response headers exceeded 64 KiB"));
-        }
-        let n = boxed.read(&mut tmp).await?;
-        if n == 0 {
-            return Err(anyhow!("malformed HTTP response from upstream (EOF before headers)"));
-        }
-        buf.extend_from_slice(&tmp[..n]);
-    };
+        // Read ONLY up to the HTTP response header boundary (\r\n\r\n) so SSE streams stay live.
+        let mut buf = Vec::with_capacity(4096);
+        let mut tmp = [0u8; 4096];
+        let sep = loop {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos;
+            }
+            if buf.len() > 64 * 1024 {
+                return Err(anyhow!("upstream HTTP response headers exceeded 64 KiB"));
+            }
+            let n = boxed.read(&mut tmp).await?;
+            if n == 0 {
+                return Err(anyhow!("malformed HTTP response from upstream (EOF before headers)"));
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        };
+        Ok::<_, anyhow::Error>((boxed, buf, sep))
+    })
+    .await
+    .map_err(|_| anyhow!("upstream HTTP connect/headers timed out after 30s"))??;
+    let _ = &mut boxed;
 
     let head_str = std::str::from_utf8(&buf[..sep]).unwrap_or("");
     let status_line = head_str.lines().next().unwrap_or("");
@@ -1783,7 +1871,7 @@ fn spawn_sse_proxy_body(
     let (tx, rx) = tokio::sync::mpsc::channel::<std::io::Result<axum::body::Bytes>>(32);
     tokio::spawn(async move {
         let mut raw_buf = up.prefix;
-        let mut pending_lines = String::new();
+        let mut pending_bytes: Vec<u8> = Vec::new();
         let mut tmp = [0u8; 8192];
         let mut eof = false;
 
@@ -1806,17 +1894,28 @@ fn spawn_sse_proxy_body(
                         done_chunked = true;
                         break;
                     };
-                    let data_start = consumed + crlf + 2;
+                    let Some(data_start) = consumed.checked_add(crlf).and_then(|x| x.checked_add(2)) else {
+                        done_chunked = true;
+                        break;
+                    };
                     if sz == 0 {
                         done_chunked = true;
                         consumed = raw_buf.len();
                         break;
                     }
-                    if data_start + sz + 2 > raw_buf.len() {
+                    let Some(chunk_end) = data_start.checked_add(sz) else {
+                        done_chunked = true;
+                        break;
+                    };
+                    let Some(next_off) = chunk_end.checked_add(2) else {
+                        done_chunked = true;
+                        break;
+                    };
+                    if next_off > raw_buf.len() {
                         break;
                     }
-                    out.extend_from_slice(&raw_buf[data_start..data_start + sz]);
-                    consumed = data_start + sz + 2;
+                    out.extend_from_slice(&raw_buf[data_start..chunk_end]);
+                    consumed = next_off;
                 }
                 if consumed > 0 {
                     raw_buf.drain(..consumed);
@@ -1831,26 +1930,25 @@ fn spawn_sse_proxy_body(
 
             if !decoded_chunk.is_empty() {
                 if filter_tools {
-                    pending_lines.push_str(&String::from_utf8_lossy(&decoded_chunk));
-                    let mut out_text = String::new();
-                    while let Some(nl) = pending_lines.find('\n') {
-                        let line = pending_lines[..=nl].to_string();
-                        pending_lines.drain(..=nl);
+                    pending_bytes.extend_from_slice(&decoded_chunk);
+                    let mut out_bytes: Vec<u8> = Vec::new();
+                    while let Some(nl) = pending_bytes.iter().position(|&b| b == b'\n') {
+                        let line_bytes: Vec<u8> = pending_bytes.drain(..=nl).collect();
                         if let Some(filtered) = filter_mcp_tools_list_body(
-                            line.as_bytes(),
+                            &line_bytes,
                             "text/event-stream",
                             &allow_tools,
                             &deny_tools,
                         ) {
-                            out_text.push_str(&String::from_utf8_lossy(&filtered));
-                            if !out_text.ends_with('\n') {
-                                out_text.push('\n');
+                            out_bytes.extend_from_slice(&filtered);
+                            if !out_bytes.ends_with(b"\n") {
+                                out_bytes.push(b'\n');
                             }
                         } else {
-                            out_text.push_str(&line);
+                            out_bytes.extend_from_slice(&line_bytes);
                         }
                     }
-                    if !out_text.is_empty() && tx.send(Ok(axum::body::Bytes::from(out_text))).await.is_err() {
+                    if !out_bytes.is_empty() && tx.send(Ok(axum::body::Bytes::from(out_bytes))).await.is_err() {
                         return;
                     }
                 } else if tx.send(Ok(axum::body::Bytes::from(decoded_chunk))).await.is_err() {
@@ -1859,8 +1957,15 @@ fn spawn_sse_proxy_body(
             }
 
             if eof {
-                if filter_tools && !pending_lines.is_empty() {
-                    let _ = tx.send(Ok(axum::body::Bytes::from(pending_lines))).await;
+                if filter_tools && !pending_bytes.is_empty() {
+                    let final_out = filter_mcp_tools_list_body(
+                        &pending_bytes,
+                        "text/event-stream",
+                        &allow_tools,
+                        &deny_tools,
+                    )
+                    .unwrap_or(pending_bytes);
+                    let _ = tx.send(Ok(axum::body::Bytes::from(final_out))).await;
                 }
                 break;
             }
@@ -2012,58 +2117,65 @@ async fn handle_mcp_door_request(
 
     let mut rpc_method = String::new();
     let mut rpc_tool = String::new();
-    let mut rpc_id = Value::Null;
+    let mut has_tools_list = false;
     if method == axum::http::Method::POST && !body.is_empty() {
-        if let Ok(v) = serde_json::from_slice::<Value>(&body) {
-            rpc_id = v.get("id").cloned().unwrap_or(Value::Null);
-            rpc_method = v.get("method").and_then(|m| m.as_str()).unwrap_or("").to_string();
-            if rpc_method == "tools/call" {
-                rpc_tool = v
-                    .pointer("/params/name")
-                    .and_then(|n| n.as_str())
-                    .unwrap_or("")
-                    .to_string();
+        match inspect_mcp_post_body(&body, &bound.allow_tools, &bound.deny_tools) {
+            McpPostDecision::Allow {
+                rpc_method: m,
+                rpc_tool: t,
+                has_tools_list: tl,
+            } => {
+                rpc_method = m;
+                rpc_tool = t;
+                has_tools_list = tl;
+            }
+            McpPostDecision::BadRequest(msg) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    [(axum::http::header::CONTENT_TYPE, HeaderValue::from_static("application/json"))],
+                    json!({ "error": msg }).to_string(),
+                )
+                    .into_response();
+            }
+            McpPostDecision::DenyTool { rpc_id, tool } => {
+                let stores_c = Arc::clone(&state.stores);
+                let org_c = state.org.clone();
+                let dn = state.name.clone();
+                let id_c = bound.identity.clone();
+                let prof_c = bound.profile.clone();
+                let tool_c = tool.clone();
+                tokio::task::spawn_blocking(move || {
+                    let _ = stores_c.record_audit_event(
+                        &org_c,
+                        &format!("door:{dn}"),
+                        "of.door_mcp_call",
+                        &id_c,
+                        &json!({
+                            "door": dn,
+                            "profile": prof_c,
+                            "method": "tools/call",
+                            "tool": tool_c,
+                            "decision": "deny",
+                            "reason": "tool_denied_by_door_policy",
+                        }),
+                    );
+                });
+                let err_body = json!({
+                    "jsonrpc": "2.0",
+                    "id": rpc_id,
+                    "error": {
+                        "code": -32001,
+                        "message": format!("tool {:?} is denied by door {:?} policy for profile {:?}", tool, state.name, bound.profile),
+                    }
+                });
+                return (
+                    StatusCode::OK,
+                    [(axum::http::header::CONTENT_TYPE, HeaderValue::from_static("application/json"))],
+                    err_body.to_string(),
+                )
+                    .into_response();
             }
         }
-    }
-
-    if rpc_method == "tools/call" && !mcp_tool_allowed(&rpc_tool, &bound.allow_tools, &bound.deny_tools) {
-        let stores_c = Arc::clone(&state.stores);
-        let org_c = state.org.clone();
-        let dn = state.name.clone();
-        let id_c = bound.identity.clone();
-        let prof_c = bound.profile.clone();
-        let tool_c = rpc_tool.clone();
-        tokio::task::spawn_blocking(move || {
-            let _ = stores_c.record_audit_event(
-                &org_c,
-                &format!("door:{dn}"),
-                "of.door_mcp_call",
-                &id_c,
-                &json!({
-                    "door": dn,
-                    "profile": prof_c,
-                    "method": "tools/call",
-                    "tool": tool_c,
-                    "decision": "deny",
-                    "reason": "tool_denied_by_door_policy",
-                }),
-            );
-        });
-        let err_body = json!({
-            "jsonrpc": "2.0",
-            "id": rpc_id,
-            "error": {
-                "code": -32001,
-                "message": format!("tool {:?} is denied by door {:?} policy for profile {:?}", rpc_tool, state.name, bound.profile),
-            }
-        });
-        return (
-            StatusCode::OK,
-            [(axum::http::header::CONTENT_TYPE, HeaderValue::from_static("application/json"))],
-            err_body.to_string(),
-        )
-            .into_response();
     }
 
     let req_ct = headers
@@ -2121,7 +2233,7 @@ async fn handle_mcp_door_request(
     let resp_ct = up.content_type.clone();
     let resp_sid = up.mcp_session_id.clone();
     let is_sse = resp_ct.to_ascii_lowercase().contains("text/event-stream");
-    let filter_tools = rpc_method == "tools/list" && (200..300).contains(&st);
+    let filter_tools = has_tools_list && (200..300).contains(&st);
 
     let resp_axum_body = if is_sse {
         spawn_sse_proxy_body(up, filter_tools, bound.allow_tools.clone(), bound.deny_tools.clone())
@@ -2495,6 +2607,30 @@ mod tests {
             .map(|t| t["name"].as_str().unwrap())
             .collect();
         assert_eq!(names, vec!["list_invoices", "get_contact"]);
+
+        // SSE without space after "data:" must also be filtered
+        let sse = format!("event: message\ndata:{}\n", resp);
+        let filtered_sse =
+            filter_mcp_tools_list_body(sse.as_bytes(), "text/event-stream", &[], &deny).unwrap();
+        let sse_str = String::from_utf8(filtered_sse).unwrap();
+        assert!(!sse_str.contains("create_journal"));
+        assert!(sse_str.contains("list_invoices"));
+
+        // JSON-RPC 2.0 batch array with a denied tools/call MUST be denied
+        let batch = json!([
+            { "jsonrpc": "2.0", "id": 1, "method": "tools/list" },
+            { "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": { "name": "delete_bill" } }
+        ]);
+        assert!(matches!(
+            inspect_mcp_post_body(&serde_json::to_vec(&batch).unwrap(), &[], &deny),
+            McpPostDecision::DenyTool { tool, .. } if tool == "delete_bill"
+        ));
+
+        // Malformed non-JSON POST fails closed (BadRequest)
+        assert!(matches!(
+            inspect_mcp_post_body(b"not-json", &[], &deny),
+            McpPostDecision::BadRequest(_)
+        ));
     }
 
     #[test]

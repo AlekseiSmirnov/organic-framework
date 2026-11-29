@@ -118,19 +118,19 @@ fn load_orgs(config_dir: &Path) -> Vec<OrgConfig> {
 
 fn resolve_org(config_dir: &Path, explicit_org: Option<&str>) -> Result<OrgConfig> {
     let orgs = load_orgs(config_dir);
-    if let Some(want) = explicit_org
+    let explicit = explicit_org
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
-        .or_else(|| std::env::var("OF_ORG").ok().as_deref().map(|_| ""))
-    {
-        let target = if !want.is_empty() {
-            want.to_string()
-        } else {
-            std::env::var("OF_ORG").unwrap_or_default()
-        };
+        .map(String::from);
+    let env_org = std::env::var("OF_ORG")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if let Some(target) = explicit.or(env_org) {
         if let Some(found) = orgs.iter().find(|o| o.name == target) {
             return Ok(found.clone());
         }
+        bail!("organization {target:?} not found in orgs.yaml");
     }
     if let Ok(cwd) = std::env::current_dir() {
         let cwd_canon = fs::canonicalize(&cwd).unwrap_or(cwd);
@@ -305,34 +305,53 @@ fn waiting_inbox_count(state_dir: &Path, org: &str, pos: &str) -> usize {
     };
     let key = format!("{org}:{pos}");
     doc.pointer(&format!("/queues/{key}"))
-        .and_then(|v| v.as_u64().or_else(|| v.as_array().map(|a| a.len() as u64)))
+        .and_then(|v| {
+            v.get("n")
+                .and_then(|x| x.as_u64())
+                .or_else(|| v.as_u64())
+                .or_else(|| v.as_array().map(|a| a.len() as u64))
+        })
         .unwrap_or(0) as usize
 }
 
-fn resolve_ask_id(conn: &Connection, ref_or_id: &str) -> Option<String> {
+fn resolve_ask_id(conn: &Connection, org: &str, ref_or_id: &str) -> Option<String> {
     let q = ref_or_id.trim();
     if q.is_empty() {
         return None;
     }
     let upper = q.to_uppercase();
-    // 1. Direct match by card ref in view_asks
+    // 1. Direct match by card ref in view_asks scoped strictly to org
     if let Ok(id) = conn.query_row(
-        "SELECT event_id FROM view_asks WHERE upper(json_extract(ask, '$.ref')) = ? \
-         OR upper(json_extract(ask, '$.ref_plain')) = ? ORDER BY ts DESC LIMIT 1",
-        params![upper, upper],
+        "SELECT event_id FROM view_asks WHERE COALESCE(org,'') = ?1 \
+         AND (upper(json_extract(ask, '$.ref')) = ?2 \
+              OR upper(json_extract(ask, '$.ref_plain')) = ?2) \
+         ORDER BY ts DESC LIMIT 1",
+        params![org, upper],
         |r| r.get::<_, String>(0),
     ) {
         return Some(id);
     }
-    // 2. Match by event_id prefix or suffix
+    // 2. Match by exact event_id, prefix, or >=8-char suffix scoped strictly to org
     if let Ok(id) = conn.query_row(
         "SELECT event_id FROM event WHERE name IN ('of.agent_question', 'of.permission_request') \
-         AND (event_id = ? OR event_id LIKE ? OR upper(json_extract(payload, '$.ref')) = ?) \
+         AND COALESCE(org,'') = ?1 \
+         AND (event_id = ?2 OR event_id LIKE ?3 OR upper(json_extract(payload, '$.ref')) = ?4) \
          ORDER BY rowid DESC LIMIT 1",
-        params![q, format!("%{q}%"), upper],
+        params![org, q, format!("{q}%"), upper],
         |r| r.get::<_, String>(0),
     ) {
         return Some(id);
+    }
+    if q.len() >= 8 {
+        if let Ok(id) = conn.query_row(
+            "SELECT event_id FROM event WHERE name IN ('of.agent_question', 'of.permission_request') \
+             AND COALESCE(org,'') = ?1 AND event_id LIKE ?2 \
+             ORDER BY rowid DESC LIMIT 1",
+            params![org, format!("%{q}")],
+            |r| r.get::<_, String>(0),
+        ) {
+            return Some(id);
+        }
     }
     None
 }
@@ -393,7 +412,7 @@ pub async fn cmd_status(args: StatusArgs) -> Result<()> {
         for item in &args.answered {
             let ask_id = conn
                 .as_ref()
-                .and_then(|c| resolve_ask_id(c, item))
+                .and_then(|c| resolve_ask_id(c, &org.name, item))
                 .unwrap_or_else(|| item.clone());
             let mut pl = json!({
                 "ask_id": ask_id,
@@ -481,80 +500,6 @@ pub struct AskArgs {
     pub org: Option<String>,
 }
 
-fn run_before_file_extensions(org_root: &Path, ev: &Value) -> Result<()> {
-    let lock_path = org_root.join("Benchfile.lock");
-    if !lock_path.is_file() {
-        return Ok(());
-    }
-    let raw = fs::read_to_string(&lock_path)?;
-    let doc: Value = serde_json::from_str(&raw)?;
-    let pkgs = doc
-        .get("packages")
-        .and_then(|v| v.as_object())
-        .or_else(|| doc.as_object());
-    let Some(pkgs) = pkgs else {
-        return Ok(());
-    };
-    let mut exts: Vec<(String, String, String)> = Vec::new();
-    for (pkg_name, entry) in pkgs {
-        let Some(arr) = entry.get("extensions").and_then(|v| v.as_array()) else {
-            continue;
-        };
-        for ext in arr {
-            let when = ext.get("when").and_then(|v| v.as_str()).unwrap_or("");
-            let target = ext.get("target").or_else(|| ext.get("module")).and_then(|v| v.as_str()).unwrap_or("");
-            if when == "before" && target == "file" {
-                if let Some(rel) = ext.get("file").and_then(|v| v.as_str()) {
-                    let fn_name = ext.get("function").and_then(|v| v.as_str()).unwrap_or("run");
-                    exts.push((pkg_name.clone(), rel.to_string(), fn_name.to_string()));
-                }
-            }
-        }
-    }
-    if exts.is_empty() {
-        return Ok(());
-    }
-    for (pkg_name, rel, fn_name) in exts {
-        let ext_path = org_root.join(&rel);
-        let src = fs::read_to_string(&ext_path)
-            .with_context(|| format!("reading filing extension {}", ext_path.display()))?;
-        let settings = pkgs
-            .get(&pkg_name)
-            .and_then(|e| e.pointer("/settings/values"))
-            .cloned()
-            .unwrap_or_else(|| json!({}));
-        let wrapper = format!(
-            "local ext = (function()\n{src}\nend)()\n\
-             return {{\n\
-               invoke = function(ev, settings)\n\
-                 if type(ext) == 'function' then return ext(ev, settings) end\n\
-                 if type(ext) == 'table' and type(ext[{fn_q}]) == 'function' then return ext[{fn_q}](ev, settings) end\n\
-                 return {{ ok = true }}\n\
-               end\n\
-             }}\n",
-            fn_q = serde_json::to_string(&fn_name)?
-        );
-        let out = of_lua_core::eval_call(
-            std::collections::BTreeMap::new(),
-            &wrapper,
-            "invoke",
-            &[ev.clone(), settings],
-        )?;
-        let denied = out.get("ok").and_then(|v| v.as_bool()) == Some(false)
-            || out.get("allow").and_then(|v| v.as_bool()) == Some(false)
-            || out.get("decision").and_then(|v| v.as_str()) == Some("deny");
-        if denied {
-            let reason = out
-                .get("reason")
-                .or_else(|| out.get("error"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("rejected by before \"file\" extension");
-            bail!("{reason}");
-        }
-    }
-    Ok(())
-}
-
 pub async fn cmd_ask(args: AskArgs) -> Result<()> {
     let config_dir = default_config_dir();
     let state_dir = default_state_dir();
@@ -587,6 +532,40 @@ pub async fn cmd_ask(args: AskArgs) -> Result<()> {
     let ev = make_event("of.agent_question", &org.name, &pos, &machine_id, json!({}));
     let ask_id = ev["of.event.id"].as_str().unwrap_or("").to_string();
 
+    let mut payload = json!({
+        "detected_by": "declared",
+        "to": to,
+        "blocking": args.blocking,
+        "text": clean_text,
+        "questions": [{
+            "question": clean_text,
+            "options": opts,
+        }],
+    });
+    if let Some(ref tags) = args.tags {
+        let tlist: Vec<String> = tags
+            .split(',')
+            .map(|x| x.trim().to_string())
+            .filter(|x| !x.is_empty())
+            .collect();
+        if !tlist.is_empty() {
+            payload["tags"] = json!(tlist);
+        }
+    }
+    if let Some(ref due) = args.due {
+        payload["due"] = Value::String(due.clone());
+    }
+
+    let mut full_ev = ev;
+    full_ev["of.payload"] = payload;
+
+    // Run locked `before "file"` extensions BEFORE burning a monotonic card ref on coord server.
+    if let Some(ref op) = org.path {
+        if let Err(reason) = of_lua_core::hooks::run_before_extensions(&expand_home(op), "file", &full_ev) {
+            bail!("ask rejected by filing extension: {reason}");
+        }
+    }
+
     let (st_ref, ref_resp) = client
         .authed(
             "POST",
@@ -610,43 +589,8 @@ pub async fn cmd_ask(args: AskArgs) -> Result<()> {
     let display_ref = card_ref
         .clone()
         .unwrap_or_else(|| ask_id.chars().rev().take(8).collect::<String>().chars().rev().collect());
-
-    let mut payload = json!({
-        "detected_by": "declared",
-        "to": to,
-        "blocking": args.blocking,
-        "text": clean_text,
-        "questions": [{
-            "question": clean_text,
-            "options": opts,
-        }],
-    });
     if let Some(ref r) = card_ref {
-        payload["ref"] = Value::String(r.clone());
-    }
-    if let Some(ref tags) = args.tags {
-        let tlist: Vec<String> = tags
-            .split(',')
-            .map(|x| x.trim().to_string())
-            .filter(|x| !x.is_empty())
-            .collect();
-        if !tlist.is_empty() {
-            payload["tags"] = json!(tlist);
-        }
-    }
-    if let Some(ref due) = args.due {
-        payload["due"] = Value::String(due.clone());
-    }
-
-    let mut full_ev = ev;
-    full_ev["of.payload"] = payload;
-
-    // Run any locked `before "file"` extension declared in the organization's Benchfile.lock
-    // before publishing the ask so organization filing rules are enforced identically in Rust.
-    if let Some(ref op) = org.path {
-        if let Err(reason) = run_before_file_extensions(&expand_home(op), &full_ev) {
-            bail!("ask rejected by filing extension: {reason}");
-        }
+        full_ev["of.payload"]["ref"] = Value::String(r.clone());
     }
 
     let (st, resp) = client.post_batch_events(&org.name, &[full_ev]).await?;
@@ -768,11 +712,11 @@ pub fn cmd_asks(args: AsksArgs) -> Result<()> {
 
     let sql = if args.all {
         "SELECT COALESCE(json_extract(ask, '$.ref'), substr(event_id, -8)), COALESCE(position, ''), \
-         COALESCE(state, ''), COALESCE(to_, ''), ts, substr(COALESCE(text, ''), 1, 100) \
+         COALESCE(state, ''), COALESCE(to_, ''), ts, substr(COALESCE(text, ''), 1, 100), COALESCE(org, '') \
          FROM view_asks ORDER BY ts DESC LIMIT 50"
     } else {
         "SELECT COALESCE(json_extract(ask, '$.ref'), substr(event_id, -8)), COALESCE(position, ''), \
-         COALESCE(state, ''), COALESCE(to_, ''), ts, substr(COALESCE(text, ''), 1, 100) \
+         COALESCE(state, ''), COALESCE(to_, ''), ts, substr(COALESCE(text, ''), 1, 100), COALESCE(org, '') \
          FROM view_asks WHERE state IN ('open', 'escalated', 'claimed') ORDER BY ts ASC"
     };
     let mut stmt = conn.prepare(sql)?;
@@ -784,13 +728,16 @@ pub fn cmd_asks(args: AsksArgs) -> Result<()> {
             r.get::<_, String>(3)?,
             r.get::<_, String>(4)?,
             r.get::<_, String>(5)?,
+            r.get::<_, String>(6)?,
         ))
     })?;
     let mut count = 0;
     for row in rows.flatten() {
-        let (card_ref, pos, st, to, ts, text) = row;
+        let (card_ref, pos, st, to, ts, text, row_org) = row;
         if let Some(ref want_org) = args.org {
-            let _ = want_org;
+            if row_org != *want_org {
+                continue;
+            }
         }
         let age = format_age_short(&ts);
         let one_line = text.replace('\n', " ");
@@ -1022,14 +969,14 @@ pub async fn cmd_who(args: WhoArgs) -> Result<()> {
         }
     }
 
-    // Query latest declared states from read-only of.db
+    // Query latest declared states from read-only of.db scoped to org
     let mut declared: HashMap<String, (String, String)> = HashMap::new();
     if let Some(conn) = open_ro_store(&state_dir) {
         if let Ok(mut stmt) = conn.prepare(
             "SELECT position, json_extract(payload, '$.state'), COALESCE(json_extract(payload, '$.waiting_on'), json_extract(payload, '$.on'), '') \
-             FROM event WHERE name = 'of.state_declared' AND position IS NOT NULL ORDER BY rowid ASC",
+             FROM event WHERE name = 'of.state_declared' AND position IS NOT NULL AND COALESCE(org,'') = ?1 ORDER BY rowid ASC",
         ) {
-            if let Ok(iter) = stmt.query_map([], |r| {
+            if let Ok(iter) = stmt.query_map(params![org.name], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, Option<String>>(1)?.unwrap_or_default(),
@@ -1152,7 +1099,7 @@ fn atty_stdin() -> bool {
 }
 
 fn emit_hook_deny(event: &str, rule: &str, reason: &str) -> ! {
-    if event == "PreToolUse" {
+    if event == "PreToolUse" || event == "before_tool" {
         let reason_json = serde_json::to_string(&format!("of-hook deny ({rule}): {reason}"))
             .unwrap_or_else(|_| "\"denied by guard\"".into());
         println!(
@@ -1165,15 +1112,24 @@ fn emit_hook_deny(event: &str, rule: &str, reason: &str) -> ! {
 
 /// Native Rust zero-Python hook dispatcher (`of-rs hook-fast <event>`).
 ///
-/// For `PreToolUse`, connects directly to `doors/hook.sock` (or falls back to sibling `of-hook`)
-/// and fails closed (exit 2) on any deny or runtime error. For non-blocking lifecycle events,
-/// records/returns cleanly with 0 Python startup overhead.
+/// For blocking events (`PreToolUse`, `before_tool`, `UserPromptSubmit`), connects directly to
+/// `doors/hook.sock` (or falls back to sibling `of-hook`) and fails closed (exit 2) on any deny
+/// or runtime error.
 pub fn cmd_hook_fast(event: &str, project: Option<PathBuf>) -> Result<()> {
+    let is_blocking = matches!(event, "PreToolUse" | "before_tool" | "UserPromptSubmit");
     let mut raw = Vec::new();
-    io::stdin().take(1024 * 1024).read_to_end(&mut raw)?;
-    let raw_str = String::from_utf8(raw).unwrap_or_default();
+    if let Err(e) = io::stdin().take(1024 * 1024).read_to_end(&mut raw) {
+        if is_blocking {
+            emit_hook_deny(event, "stdin_error", &format!("failed reading hook stdin: {e}"));
+        }
+        return Ok(());
+    }
+    let raw_str = match String::from_utf8(raw) {
+        Ok(s) => s,
+        Err(_) if is_blocking => emit_hook_deny(event, "invalid_payload", "non-UTF-8 hook stdin"),
+        Err(_) => String::new(),
+    };
 
-    let is_blocking = event == "PreToolUse" || event == "UserPromptSubmit";
     let mut payload: Value = if raw_str.trim().is_empty() {
         json!({})
     } else {
@@ -1212,17 +1168,26 @@ pub fn cmd_hook_fast(event: &str, project: Option<PathBuf>) -> Result<()> {
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
+    let resolved_proj = project.clone().or_else(|| {
+        resolve_org(&default_config_dir(), None)
+            .ok()
+            .and_then(|o| o.path)
+            .map(|p| expand_home(&p))
+    });
 
     // 1. Fast path: persistent Rust supervisor hook.sock (~2ms)
     if sock_path.exists() {
         if let Ok(mut stream) = StdUnixStream::connect(&sock_path) {
             let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
             let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-            let req = json!({
+            let mut req = json!({
                 "event": event,
                 "harness": harness,
                 "payload": payload,
             });
+            if let Some(ref pp) = resolved_proj {
+                req["project"] = Value::String(pp.display().to_string());
+            }
             let mut line = serde_json::to_string(&req)?;
             line.push('\n');
             if stream.write_all(line.as_bytes()).is_ok() {
@@ -1235,33 +1200,30 @@ pub fn cmd_hook_fast(event: &str, project: Option<PathBuf>) -> Result<()> {
                     }
                 }
                 if let Ok(val) = serde_json::from_str::<Value>(resp.trim()) {
-                    let decision = val.get("decision").and_then(|v| v.as_str()).unwrap_or("");
-                    if decision == "allow" {
+                    let rule = val.get("rule").and_then(|v| v.as_str()).unwrap_or("guard");
+                    // On project_mismatch from a shared supervisor socket, fall through to per-project of-hook.
+                    if rule != "project_mismatch" {
+                        let decision = val.get("decision").and_then(|v| v.as_str()).unwrap_or("");
+                        if decision == "allow" {
+                            return Ok(());
+                        }
+                        if is_blocking || decision == "deny" {
+                            let reason = val
+                                .get("reason")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("denied by guard");
+                            emit_hook_deny(event, rule, reason);
+                        }
                         return Ok(());
                     }
-                    if is_blocking || decision == "deny" {
-                        let rule = val.get("rule").and_then(|v| v.as_str()).unwrap_or("guard");
-                        let reason = val
-                            .get("reason")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("denied by guard");
-                        emit_hook_deny(event, rule, reason);
-                    }
-                    return Ok(());
                 }
             }
         }
     }
 
-    // 2. Fallback: sibling `of-hook` binary for blocking events
+    // 2. Fallback: sibling `of-hook` binary for blocking events (always fail-closed)
     if is_blocking {
-        let proj = project.or_else(|| {
-            resolve_org(&default_config_dir(), None)
-                .ok()
-                .and_then(|o| o.path)
-                .map(|p| expand_home(&p))
-        });
-        let Some(proj_path) = proj else {
+        let Some(proj_path) = resolved_proj else {
             emit_hook_deny(event, "missing_project", "cannot resolve organization project");
         };
         let hook_bin = std::env::current_exe()
@@ -1281,18 +1243,25 @@ pub fn cmd_hook_fast(event: &str, project: Option<PathBuf>) -> Result<()> {
                 "neither hook.sock nor of-hook is available",
             );
         };
-        let mut child = Command::new(bin)
+        let mut child = match Command::new(bin)
             .args(["run", "--project"])
             .arg(&proj_path)
             .args(["--event", event, "--harness", &harness])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .spawn()?;
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(e) => emit_hook_deny(event, "runtime_error", &format!("failed spawning of-hook: {e}")),
+        };
         if let Some(mut sin) = child.stdin.take() {
-            let _ = sin.write_all(serde_json::to_string(&payload)?.as_bytes());
+            let _ = sin.write_all(serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into()).as_bytes());
         }
-        let out = child.wait_with_output()?;
+        let out = match child.wait_with_output() {
+            Ok(o) => o,
+            Err(e) => emit_hook_deny(event, "runtime_error", &format!("of-hook wait failed: {e}")),
+        };
         if !out.status.success() {
             let reason = String::from_utf8_lossy(&out.stderr).trim().to_string();
             emit_hook_deny(
@@ -1305,19 +1274,33 @@ pub fn cmd_hook_fast(event: &str, project: Option<PathBuf>) -> Result<()> {
     Ok(())
 }
 
+fn valid_studio_pos(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 32
+        && !s.contains(':')
+        && s.chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+}
+
 /// Programmatic card answer helper used by Studio API (`/api/asks/answer`).
-pub async fn answer_card_via_coord(org_name: &str, ref_or_id: &str, answer: &str, by: &str) -> Result<String> {
+pub async fn answer_card_via_coord(
+    org_name: &str,
+    state_dir: &Path,
+    ref_or_id: &str,
+    answer: &str,
+    by: &str,
+) -> Result<String> {
     let config_dir = default_config_dir();
-    let state_dir = default_state_dir();
     let org = resolve_org(&config_dir, Some(org_name))?;
-    let machine_id = load_machine_id(&state_dir);
+    let machine_id = load_machine_id(state_dir);
     let server_url = resolve_server_url(&org, &config_dir)?;
-    let client = CoordHttpClient::new(server_url, config_dir, state_dir.clone(), machine_id.clone());
-    let conn = open_ro_store(&state_dir);
-    let ask_id = conn
-        .as_ref()
-        .and_then(|c| resolve_ask_id(c, ref_or_id))
-        .unwrap_or_else(|| ref_or_id.to_string());
+    let client = CoordHttpClient::new(server_url, config_dir, state_dir.to_path_buf(), machine_id.clone());
+    let conn = open_ro_store(state_dir);
+    let ask_id = match conn.as_ref() {
+        Some(c) => resolve_ask_id(c, &org.name, ref_or_id)
+            .ok_or_else(|| anyhow!("ask {ref_or_id:?} not found in organization {:?}", org.name))?,
+        None => ref_or_id.to_string(),
+    };
     let (clean_ans, _) = neutralize_mentions(answer);
     let ev = make_event(
         "of.agent_question_answered",
@@ -1348,21 +1331,30 @@ pub async fn answer_card_via_coord(org_name: &str, ref_or_id: &str, answer: &str
 /// Programmatic message send helper used by Studio API (`/api/send`).
 pub async fn send_msg_via_coord(
     org_name: &str,
+    state_dir: &Path,
     from_pos: &str,
     target: &str,
     text: &str,
     fyi: bool,
 ) -> Result<String> {
+    if !valid_studio_pos(from_pos) {
+        bail!("invalid sender position {from_pos:?}");
+    }
     let config_dir = default_config_dir();
-    let state_dir = default_state_dir();
     let org = resolve_org(&config_dir, Some(org_name))?;
-    let machine_id = load_machine_id(&state_dir);
-    let server_url = resolve_server_url(&org, &config_dir)?;
-    let client = CoordHttpClient::new(server_url, config_dir, state_dir, machine_id);
     let (to_org, to_pos) = match target.split_once(':') {
         Some((o, p)) => (o.to_string(), p.to_string()),
         None => (org.name.clone(), target.to_string()),
     };
+    if to_org != org.name {
+        bail!("cross-organization send from {:?} to {:?} is not allowed via Studio API", org.name, to_org);
+    }
+    if !valid_studio_pos(&to_pos) {
+        bail!("invalid recipient position {to_pos:?}");
+    }
+    let machine_id = load_machine_id(state_dir);
+    let server_url = resolve_server_url(&org, &config_dir)?;
+    let client = CoordHttpClient::new(server_url, config_dir, state_dir.to_path_buf(), machine_id);
     let (clean_text, _) = neutralize_mentions(text);
     let msg_id = Uuid::now_v7().to_string();
     let body = json!({
@@ -1410,15 +1402,32 @@ mod tests {
     }
 
     #[test]
-    fn resolve_ask_id_matches_ref_case_insensitively() {
+    fn resolve_ask_id_matches_ref_case_insensitively_and_scopes_org() {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
-            "CREATE TABLE view_asks (event_id TEXT PRIMARY KEY, ts TEXT, ask TEXT);
-             CREATE TABLE event (event_id TEXT PRIMARY KEY, name TEXT, payload TEXT);
-             INSERT INTO view_asks VALUES ('ev-1', '2026-11-28T18:00:00Z', '{\"ref\":\"AC-42\"}');",
+            "CREATE TABLE view_asks (event_id TEXT PRIMARY KEY, org TEXT, ts TEXT, ask TEXT);
+             CREATE TABLE event (event_id TEXT PRIMARY KEY, org TEXT, name TEXT, payload TEXT);
+             INSERT INTO view_asks VALUES ('ev-1', 'acme', '2026-11-28T18:00:00Z', '{\"ref\":\"AC-42\"}');
+             INSERT INTO view_asks VALUES ('ev-2', 'beta', '2026-11-28T18:00:00Z', '{\"ref\":\"BT-10\"}');",
         )
         .unwrap();
-        assert_eq!(resolve_ask_id(&conn, "ac-42").as_deref(), Some("ev-1"));
-        assert_eq!(resolve_ask_id(&conn, "AC-99"), None);
+        assert_eq!(resolve_ask_id(&conn, "acme", "ac-42").as_deref(), Some("ev-1"));
+        assert_eq!(resolve_ask_id(&conn, "acme", "BT-10"), None);
+        assert_eq!(resolve_ask_id(&conn, "acme", "AC-99"), None);
+    }
+
+    #[test]
+    fn waiting_inbox_count_reads_relay_object_shape() {
+        let tmp = std::env::temp_dir().join(format!("of-inbox-test-{}", Uuid::now_v7()));
+        fs::create_dir_all(&tmp).unwrap();
+        fs::write(
+            tmp.join("relay-queues.json"),
+            r#"{"queues":{"acme:ops":{"n":3},"acme:dev":2,"acme:qa":[1,2,3,4]}}"#,
+        )
+        .unwrap();
+        assert_eq!(waiting_inbox_count(&tmp, "acme", "ops"), 3);
+        assert_eq!(waiting_inbox_count(&tmp, "acme", "dev"), 2);
+        assert_eq!(waiting_inbox_count(&tmp, "acme", "qa"), 4);
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
