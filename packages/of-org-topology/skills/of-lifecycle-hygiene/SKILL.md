@@ -15,11 +15,12 @@ Before creating any position in `config/organization.lua` / `config/topology.lua
 - **`durable` / `bounded` + `external_builder`**: Workstreams driven by a human or external interactive studio via `github_pr` with an active **`ops_counterpart`**.
 - **`ephemeral` (subagent)**: Parallel hypotheses, PR modules, fresh-context reviews, or read-only research inside a position's mandate. Never needs a registry position.
 
-## 2. Close Bounded Projects Promptly
-When a bounded project's `close_criteria` is satisfied:
-1. Archive any durable operational runbook into the owning system's docs or Bench skill.
-2. Mark the position `status = "finished"` (or `parked`) and close its pane (with owner sign-off where required).
-3. Never leave a finished bugfix or migration lane sitting idle as a permanent resident pane.
+## 2. Mandatory Reorg / Park Handover Protocol (Zero Orphaned Cards)
+Never park, retire, or close any position while it still owns open `of asks` cards, active `works`, or unread inbox items. Before closing a pane or applying a consolidation diff:
+1. **Audit open cards:** list all open `of asks` owned by the retiring position.
+2. **Reassign or withdraw every card:** run `of asks reassign --from-position <old> --to <active_successor> "reorg handover"` (emits append-only `of.ask_reassigned` events preserving card IDs and history) — or withdraw obsolete cards explicitly.
+3. **Wire aliases:** add `<old>` to the active successor's `aliases` in `config/organization.lua` so any in-flight relay or reply resolves to the live keeper.
+4. **Archive runbooks & close:** move durable operational procedures into repo docs or Bench skills, mark `status = "parked"`/`"finished"`, close the pane (with owner sign-off where required), and verify `orphan_ask == 0` and `orphan_work == 0` via `of-org-topology lib.audit audit`.
 
 ## 3. Keep Briefs Under 2 KB; Move Procedures to Skills
 A position's brief is injected on every turn. Store only mandate, systems/Doors, and active goals (`< 2 KB`). Move step-by-step runbooks and regulatory checklists into on-demand Bench skills (`skills/*/SKILL.md`).

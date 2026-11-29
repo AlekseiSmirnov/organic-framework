@@ -82,7 +82,21 @@ function M.audit(snap, settings)
     end
   end
 
-  -- 3. Founder queue drag
+  -- 3. Founder queue drag + 3b. Orphaned asks under inactive/parked/missing positions
+  local open_asks = type(s.open_asks) == "table" and s.open_asks or {}
+  for _, a in ipairs(open_asks) do
+    if type(a) == "table" and (a.state == nil or a.state == "open" or a.state == "escalated") then
+      local aid = tostring(a.ref or a.event_id or a.id or "?")
+      local apos = tostring(a.position or "")
+      local owner = pos_by_name[apos]
+      if apos == "" or not owner or not schema.is_active(owner.status) then
+        add("orphan_ask",
+            string.format("open ask '%s' belongs to missing or inactive position '%s'", aid, apos),
+            "reassign open asks with `of asks reassign --from-position <old> --to <successor>` and add <old> to successor aliases before parking")
+      end
+    end
+  end
+
   local asks = type(s.owner_asks) == "table" and s.owner_asks or nil
   if asks then
     local open_cnt = tonumber(asks.open_count) or 0

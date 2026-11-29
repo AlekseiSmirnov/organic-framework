@@ -85,10 +85,10 @@ READS = ("of.agent_message_in", "of.agent_message_out", "of.agent_question", "of
          "of.ask_escalated", "of.ask_withdrawn", "of.human_prompt", "of.mandate_check", "of.permission_denied",
          "of.permission_request", "of.permission_resolved", "of.session_end", "of.session_start",
          "of.state_declared", "of.turn_end", "of.turn_error", "of.prompt_origin", "of.diff_approved", "of.diff_applied",
-         "of.agent_question_judged", "of.ask_amended", "of.ask_ref", "of.decision_accepted", "of.decision_cutover")
+         "of.agent_question_judged", "of.ask_amended", "of.ask_reassigned", "of.ask_ref", "of.decision_accepted", "of.decision_cutover")
 ANY_SOURCE = ("of.ask_withdrawn", "of.agent_question_answered", "of.agent_question", "of.state_declared",
               "of.ask_escalated", "of.prompt_origin", "of.diff_approved", "of.diff_applied",
-              "of.agent_question_judged", "of.ask_amended", "of.ask_ref", "of.decision_accepted",
+              "of.agent_question_judged", "of.ask_amended", "of.ask_reassigned", "of.ask_ref", "of.decision_accepted",
               "of.decision_cutover")  # written by tools, and by the server (of ask, of status, the popup,
 # reconcile), not only by hooks
 
@@ -379,6 +379,17 @@ def project(rows, state=None):
             ask = by_id.get((r["payload"] or {}).get("ask_id"))
             if ask is not None and not ask.get("ref"):
                 ask["ref"] = (r["payload"] or {}).get("ref")
+            continue
+        if name == "of.ask_reassigned":  # reorg/park handover: transfer an open ask to an active successor position
+            p_ = r["payload"] or {}
+            ask = by_id.get(p_.get("ask_id"))
+            new_pos = (p_.get("to_position") or "").strip()
+            if ask and new_pos and ask["state"] in ("open", "escalated", "claimed"):
+                ask.setdefault("reassigned_from", ask.get("position"))
+                ask["position"] = new_pos
+                ask["reassigned_at"] = r["ts"]
+                if p_.get("reason"):
+                    ask["reassigned_reason"] = p_["reason"]
             continue
         if name == "of.ask_amended":  # the asker corrects its open ask in place: a new version, never a closure
             amend(by_id.get((r["payload"] or {}).get("ask_id")), r)

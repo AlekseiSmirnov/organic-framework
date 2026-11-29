@@ -3992,6 +3992,35 @@ def cmd_asks(args):
             print(said, file=sys.stderr if not done else sys.stdout)
         _reconcile_ask_tokens(_load_quiet())
         return 0 if done or "sending" in said else 1
+    if args.action == "reassign":
+        import of_events
+        to_pos = (getattr(args, "to", None) or "").strip()
+        from_pos = (getattr(args, "from_position", None) or "").strip()
+        if not to_pos or (not args.id and not from_pos):
+            raise OfError("usage: of asks reassign <ask id|ref> --to <position> [reason] "
+                          "OR of asks reassign --from-position <old> --to <new> [reason]")
+        if from_pos:
+            hits = [a for a in asks if a.get("position") == from_pos and a["state"] in ("open", "escalated")]
+        else:
+            hits = [a for a in asks if a["state"] in ("open", "escalated") and (
+                a["event_id"].startswith(args.id) or a["event_id"].endswith(args.id)
+                or a.get("ref") == args.id or a.get("ref_plain") == args.id)]
+            if len(hits) != 1:
+                raise OfError(f"{len(hits)} open asks match {args.id!r}")
+        reason = " ".join(args.reason) or f"reorg handover to {to_pos}"
+        actor = (getattr(args, "by", None) or "").strip() or _asks_actor()
+        for a in hits:
+            of_events.emit("ask_reassigned", {
+                "ask_id": a["event_id"],
+                "from_position": a.get("position"),
+                "to_position": to_pos,
+                "reason": reason,
+                "by": actor,
+            }, org=a.get("org"), position=to_pos)
+            print(f"reassigned: {a.get('ref') or a['event_id'][-8:]}  {a.get('position')} -> {to_pos}")
+        print(f"reassigned {len(hits)} ask(s) -> {to_pos}")
+        _reconcile_ask_tokens(_load_quiet())
+        return 0
     if args.action == "withdraw":
         import of_events
         if not args.id:
@@ -9116,10 +9145,11 @@ def build_parser():
     imp.set_defaults(fn=cmd_import)
     ak = sub.add_parser("asks", help="open asks waiting on the owner, oldest first (read-only)")
     ak.add_argument("--org", help="only this organization's positions (the door forces the caller's)")
-    ak.add_argument("action", nargs="?", choices=["list", "show", "withdraw", "answered", "answer", "deny", "judge",
+    ak.add_argument("action", nargs="?", choices=["list", "show", "withdraw", "reassign", "answered", "answer", "deny", "judge",
                                                   "deliver", "refs"],
                     default="list", help="show <id>: one card and its answer, read-only; answered <id>: closes it, and "
                     "an agent closing the owner's question cites his answer with --prompt; "
+                    "reassign <id> --to <pos> | --from-position <old> --to <new>: transfer open cards during a reorg; "
                     "refs: give the open asks filed before card ids existed their ids (once); "
                     "deny <id>: cancel the asking session's permission prompt with Esc; "
                     "deliver [<position>]: type the founder's answers not yet in the pane; "
@@ -9149,6 +9179,9 @@ def build_parser():
     ak.add_argument("--pending", action="store_true", help="judge: the candidates the Stop hook queued")
     ak.add_argument("--pane", help="judge: the asking agent's pane, for the correction")
     ak.add_argument("--dry-run", action="store_true", help="judge: print the verdicts; deny: show the key without pressing it")
+    ak.add_argument("--to", help="reassign: active successor position receiving the open card(s)")
+    ak.add_argument("--from-position", help="reassign: bulk-transfer all open cards from a parked/retired position")
+    ak.add_argument("--by", help="reassign: position or actor recording the reorg handover")
     ak.set_defaults(fn=cmd_asks)
     pk = sub.add_parser("passkey", help="enroll or revoke a person's passkey for approving diffs from a phone "
                                         "(docs/remote.md §6; the owner's terminal only)")

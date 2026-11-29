@@ -3,6 +3,7 @@
 return {
   { name = "of.agent_question",          writer = "of ask; the hook (a permission prompt, a heuristic candidate); the judge (a pane card)" },
   { name = "of.ask_amended",             writer = "of ask --amend" },
+  { name = "of.ask_reassigned",          writer = "of asks reassign" },
   { name = "of.ask_ref",                 writer = "the pulse (a card id given later)" },
   { name = "of.agent_question_judged",   writer = "the judge" },
   { name = "of.agent_question_answered", writer = "the popup and the panel; of asks answer; of status --answered; the relay" },

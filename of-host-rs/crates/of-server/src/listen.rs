@@ -1276,6 +1276,7 @@ pub fn run_lua_view(conn: &Connection, state_dir: &Path, lv: &LuaViewSpec, top: 
                 "of.permission_request".to_string(),
                 "of.ask_withdrawn".to_string(),
                 "of.ask_amended".to_string(),
+                "of.ask_reassigned".to_string(),
                 "of.ask_escalated".to_string(),
                 "of.ask_ref".to_string(),
                 "of.decision_accepted".to_string(),

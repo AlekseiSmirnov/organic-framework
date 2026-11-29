@@ -102,7 +102,7 @@ pub fn render_plan(opts: &ServicesInstallOpts) -> BTreeMap<PathBuf, (String, u32
 
     if opts.use_lua_asks {
         listen_yaml.push_str(&format!(
-            "\nlua_views:\n  - name: asks\n    version: \"31\"\n    mode: card_view\n    script: {}\n    function: project_and_group\n    min_gap_s: 3\n    trigger_events:\n      - of.agent_question\n      - of.agent_question_answered\n      - of.permission_request\n      - of.permission_denied\n      - of.permission_resolved\n      - of.ask_withdrawn\n      - of.ask_amended\n      - of.ask_escalated\n      - of.ask_ref\n      - of.decision_accepted\n      - of.agent_question_judged\n      - of.human_prompt\n      - of.turn_end\n      - of.session_end\n      - of.state_declared\n  - name: pulse\n    version: \"1\"\n    mode: pulse_eval\n    script: {}\n    function: evaluate\n    interval_s: 300\n",
+            "\nlua_views:\n  - name: asks\n    version: \"31\"\n    mode: card_view\n    script: {}\n    function: project_and_group\n    min_gap_s: 3\n    trigger_events:\n      - of.agent_question\n      - of.agent_question_answered\n      - of.permission_request\n      - of.permission_denied\n      - of.permission_resolved\n      - of.ask_withdrawn\n      - of.ask_amended\n      - of.ask_reassigned\n      - of.ask_escalated\n      - of.ask_ref\n      - of.decision_accepted\n      - of.agent_question_judged\n      - of.human_prompt\n      - of.turn_end\n      - of.session_end\n      - of.state_declared\n  - name: pulse\n    version: \"1\"\n    mode: pulse_eval\n    script: {}\n    function: evaluate\n    interval_s: 300\n",
             asks_lua.display(),
             pulse_lua.display()
         ));
@@ -112,7 +112,7 @@ pub fn render_plan(opts: &ServicesInstallOpts) -> BTreeMap<PathBuf, (String, u32
         listen_yaml.push_str("\njobs:\n");
         if !opts.use_lua_asks {
             listen_yaml.push_str(&format!(
-                "  - name: asks\n    version: \"31\"\n    own_cursor: true\n    bump_views_seq: true\n    min_gap_s: 3\n    timeout_s: 60\n    trigger_events: [\"of.agent_question\", \"of.agent_question_answered\", \"of.permission_request\", \"of.ask_withdrawn\", \"of.ask_amended\", \"of.ask_escalated\", \"of.ask_ref\", \"of.decision_accepted\", \"of.agent_question_judged\", \"of.human_prompt\", \"of.turn_end\", \"of.session_end\", \"of.state_declared\", \"of.redacted\"]\n    cmd: [\"/usr/bin/python3\", \"{}\", \"asks\"]\n    log_file: listen.log\n",
+                "  - name: asks\n    version: \"31\"\n    own_cursor: true\n    bump_views_seq: true\n    min_gap_s: 3\n    timeout_s: 60\n    trigger_events: [\"of.agent_question\", \"of.agent_question_answered\", \"of.permission_request\", \"of.ask_withdrawn\", \"of.ask_amended\", \"of.ask_reassigned\", \"of.ask_escalated\", \"of.ask_ref\", \"of.decision_accepted\", \"of.agent_question_judged\", \"of.human_prompt\", \"of.turn_end\", \"of.session_end\", \"of.state_declared\", \"of.redacted\"]\n    cmd: [\"/usr/bin/python3\", \"{}\", \"asks\"]\n    log_file: listen.log\n",
                 step_py.display()
             ));
         }

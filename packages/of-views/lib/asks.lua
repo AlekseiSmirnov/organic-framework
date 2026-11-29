@@ -205,6 +205,17 @@ function M.project_and_group(events)
         a.ref = pl.ref
         a.ref_plain = pl.ref
       end
+    elseif name == "of.ask_reassigned" then
+      local a = pl.ask_id and by_id[pl.ask_id] or nil
+      local new_pos = type(pl.to_position) == "string" and trim(pl.to_position) or ""
+      if a and new_pos ~= "" and (a.state == "open" or a.state == "escalated" or a.state == "claimed") then
+        a.reassigned_from = a.reassigned_from or a.position
+        a.position = new_pos
+        a.reassigned_at = r.ts
+        if type(pl.reason) == "string" and #pl.reason > 0 then
+          a.reassigned_reason = pl.reason
+        end
+      end
     elseif name == "of.ask_amended" then
       local a = pl.ask_id and by_id[pl.ask_id] or nil
       if a and a.state == "open" and not a.claimed_at then

@@ -221,6 +221,21 @@ function M.validate(cfg, settings)
     end
   end
 
+  -- Optional pre-apply check: refuse/warn parking a position that still owns open asks
+  local open_asks = type(cfg) == "table" and type(cfg.open_asks) == "table" and cfg.open_asks or {}
+  for _, a in ipairs(open_asks) do
+    if type(a) == "table" and (a.state == nil or a.state == "open" or a.state == "escalated") then
+      local aid = tostring(a.ref or a.event_id or a.id or "?")
+      local apos = tostring(a.position or "")
+      local owner = positions[apos]
+      if apos == "" or not owner or not schema.is_active(owner.status) then
+        add("orphan_ask",
+            string.format("open ask '%s' is owned by inactive or missing position '%s'", aid, apos),
+            "reassign open asks with `of asks reassign --from-position <old> --to <successor>` before applying the reorg diff")
+      end
+    end
+  end
+
   -- Admin resident budget check
   if resident_by_realm.admin > s.max_resident_admin then
     add("admin_resident_budget",

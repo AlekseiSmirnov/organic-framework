@@ -106,13 +106,16 @@ bad_snap = {
         {"id": "w-ext", "owner": "acme_ext", "status": "active"},
         {"id": "w-ret", "owner": "acme_old", "status": "active"},
     ],
+    "open_asks": [
+        {"ref": "AC-101", "position": "acme_old", "state": "open"},
+    ],
     "owner_asks": {"open_count": 42, "stale_count": 12},
     "quota_pools": [{"name": "shared", "value_tokens": 800, "ops_tokens": 200, "admin_tokens": 0}],
     "handoffs": [{"id": "rel-1", "kind": "delivery_packet", "pr": "acme/store#99"}],
 }
 a_bad = call("lib.audit", "audit", [bad_snap])
 acodes = sorted({f["code"] for f in a_bad["findings"]})
-for exp in ("cadence_mismatch", "unclosed_bounded_project", "orphan_work", "founder_queue_drag", "quota_pool_contention", "missing_delivery_packet"):
+for exp in ("cadence_mismatch", "unclosed_bounded_project", "orphan_work", "orphan_ask", "founder_queue_drag", "quota_pool_contention", "missing_delivery_packet"):
     assert exp in acodes, f"missing audit code {exp} in {acodes}"
 
 # 4. DSM J(P) scorer & optimizer on neutral acme-commerce atoms
