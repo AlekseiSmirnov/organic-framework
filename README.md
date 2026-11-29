@@ -11,8 +11,8 @@ Organic Framework (OF) organizes people and AI agents as one organization. Every
 
 **Organic Framework v2** is a clean **Rust + Pure Lua** platform:
 - **Zero-opinion Rust host kernel** (`of-rs`, `of-hook`, `of-server`): single-binary CLI, fail-closed tool guard, zero-secret Doors supervisor, coordination server, relay, listener, and offline SHA-256 Bench package verifier. Zero Python runtime dependency.
-- **10 Core Pure-Lua Bench packages** (`packages/`): organization structure, 3-realm org topology (`of-org-topology`), declarative guard rules (`of-guard`), zero-secret Doors (`of-access`), harness adapters (`of-adapters`), records, hooks, state machines, and views.
-- **Composable Standalone Bench packages** (`github.com/organic-framework/of-*`): install optional capabilities (`of-studio`, `of-inventory`, `of-alerts`, `of-asks`, `of-diagnose`, `of-capacity`, `of-onboarding`, `of-handover`, `of-schedule`) via pinned Git tags with `of-rs bench add`.
+- **11 Core Pure-Lua Bench packages** (`packages/`): organization structure, 3-realm org topology (`of-org-topology`), canonical decision cards (`of-asks`), declarative guard rules (`of-guard`), zero-secret Doors (`of-access`), harness adapters (`of-adapters`), records, hooks, state machines, and views.
+- **Composable Standalone Bench packages** (`github.com/organic-framework/of-*`): install optional capabilities (`of-studio`, `of-inventory`, `of-alerts`, `of-diagnose`, `of-capacity`, `of-onboarding`, `of-handover`, `of-schedule`) via pinned Git tags with `of-rs bench add`.
 
 > **Looking for OF v1 (legacy Python runtime)?** It is preserved on the frozen [`v1` branch](https://github.com/organic-framework/organic-framework/tree/v1) and tag `v0.2.0`. Use `scripts/migrate-v1-data.py` and [`docs/migrate-v1-to-v2.md`](docs/migrate-v1-to-v2.md) for a one-time data migration from v1 to v2.
 
@@ -34,7 +34,7 @@ Prebuilt release tarballs (`linux-x86_64`, `linux-aarch64`, `darwin-aarch64`) wi
 OF_VERSION=v2.0.0-rc.1 curl -fsSL https://raw.githubusercontent.com/organic-framework/organic-framework/v2.0.0-rc.1/scripts/install-v2.sh | sh
 ```
 
-This installs `of-rs`, `of-hook-rs`, `of-server-rs`, and the 10 Core Bench packages into `~/of-v2` and links the binaries into `~/.local/bin`.
+This installs `of-rs`, `of-hook-rs`, `of-server-rs`, and the 11 Core Bench packages into `~/of-v2` and links the binaries into `~/.local/bin`.
 
 ### Building from source
 
@@ -47,13 +47,11 @@ cargo build --locked --release --workspace
 ## Quickstart
 
 ```sh
-# 1. Initialize a new organization repository with the 10 Core packages
+# 1. Initialize a new organization repository with the 11 Core packages
 of-rs init --project ~/acme/org --org acme --packages-dir ~/of-v2/packages --apply
 of-rs bench check --project ~/acme/org
 
-# 2. (Optional) Add standalone Bench packages by pinned Git tag / commit
-of-rs bench add --project ~/acme/org of-asks \
-  --git https://github.com/organic-framework/of-asks.git --rev f6077a5a4bb6fc50b9d9d93b08622e45832ac200
+# 2. (Optional) Add standalone Bench packages by pinned Git tag
 of-rs bench add --project ~/acme/org of-studio \
   --git https://github.com/organic-framework/of-studio.git --tag v1.0.0
 of-rs bench add --project ~/acme/org of-inventory \

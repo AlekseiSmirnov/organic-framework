@@ -1,7 +1,7 @@
 package {
   name    = "of-standard",
   version = "2.0.0",
-  summary = "Organic Framework v2 core bundle: state machine, records, hooks, guard, access, structure, adapters, views, and org topology",
+  summary = "Organic Framework v2 core bundle: state machine, records, hooks, guard, access, structure, asks, adapters, views, and org topology",
   license = "Apache-2.0",
   main    = "main.lua",
 }
@@ -14,6 +14,7 @@ depends {
   "of-guard ~> 1",
   "of-access ~> 1",
   "of-organizational-structure ~> 1",
+  "of-asks ~> 2",
   "of-adapters ~> 1",
   "of-views ~> 1",
   "of-org-topology ~> 1",

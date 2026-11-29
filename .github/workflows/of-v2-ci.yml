@@ -133,9 +133,7 @@ jobs:
           grep -Fq "doors = {" "$ORG/config/access.lua"
           ! grep -Fq '["config/access.lua"]' "$ORG/config/access.lua"
 
-          # Verify pinned Git standalone package install (of-asks by rev, of-studio + of-inventory by tag)
-          "$BIN" bench add --project "$ORG" of-asks \
-            --git https://github.com/organic-framework/of-asks.git --rev f6077a5a4bb6fc50b9d9d93b08622e45832ac200
+          # Verify 1-command pinned Git standalone package install (of-studio + of-inventory; of-asks is bundled in Core)
           "$BIN" bench add --project "$ORG" of-studio \
             --git https://github.com/organic-framework/of-studio.git --tag v1.0.0
           "$BIN" bench add --project "$ORG" of-inventory \
