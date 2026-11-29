@@ -9,13 +9,14 @@ use crate::{
     read_lock, read_regular_string, safe_join_rel, valid_pkg_name, DEFAULT_MAX_INSTRUCTIONS,
     DEFAULT_MAX_MEMORY_BYTES, FILE_MAX,
 };
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use mlua::ChunkMode;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 const HOOK_EVENTS: &[&str] = &[
     "before_tool", "after_tool", "turn_end", "session_start",
@@ -638,16 +639,784 @@ fn read_pkg_extensions(project: &Path, pkg: &str, version: &str, extendable: &Ha
     Ok(out)
 }
 
+/// Resolve the cache root for remote Git packages (`OF_BENCH_CACHE_DIR` or `$XDG_DATA_HOME/of/bench-cache`,
+/// defaulting to `~/.local/share/of/bench-cache`).
+pub fn bench_cache_root() -> PathBuf {
+    if let Ok(v) = std::env::var("OF_BENCH_CACHE_DIR") {
+        let t = v.trim();
+        if !t.is_empty() {
+            return PathBuf::from(t);
+        }
+    }
+    let data_home = std::env::var("XDG_DATA_HOME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            format!(
+                "{}/.local/share",
+                std::env::var("HOME").unwrap_or_else(|_| "/tmp".into())
+            )
+        });
+    PathBuf::from(data_home).join("of").join("bench-cache")
+}
+
+/// Validate a Git repository URL, rejecting option-injection (`-...`), `ext::` helpers, and control/whitespace chars.
+pub fn validate_git_url(url: &str) -> Result<()> {
+    if url.is_empty() || url.trim() != url {
+        bail!("invalid git url {url:?}: must be non-empty without surrounding whitespace");
+    }
+    if url.starts_with('-') {
+        bail!("invalid git url {url:?}: leading '-' is refused (option injection)");
+    }
+    if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        bail!("invalid git url {url:?}: whitespace and control characters are refused");
+    }
+    if url.to_ascii_lowercase().starts_with("ext::") {
+        bail!("invalid git url {url:?}: ext:: transport is refused");
+    }
+    Ok(())
+}
+
+/// Validate a Git ref name (`tag` or `branch`), rejecting option injection, control/whitespace chars, and traversal.
+pub fn validate_git_ref(kind: &str, val: &str) -> Result<()> {
+    if val.is_empty() || val.trim() != val {
+        bail!("invalid git {kind} {val:?}: must be non-empty");
+    }
+    if val.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        bail!("invalid git {kind} {val:?}: whitespace and control characters are refused");
+    }
+    if val.starts_with('-') {
+        bail!("invalid git {kind} {val:?}: leading '-' is refused");
+    }
+    if val.starts_with('/') || val.ends_with('/') || val.contains("..") || val.contains('\\') {
+        bail!("invalid git {kind} {val:?}: unsafe ref syntax");
+    }
+    Ok(())
+}
+
+/// Validate and lowercase-normalize a 40-hex Git commit SHA.
+pub fn validate_git_sha(rev: &str) -> Result<String> {
+    if rev.len() != 40 || !rev.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("invalid git rev {rev:?}: expected 40-character hex commit SHA");
+    }
+    Ok(rev.to_ascii_lowercase())
+}
+
+struct TmpDirGuard(Option<PathBuf>);
+
+impl TmpDirGuard {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for TmpDirGuard {
+    fn drop(&mut self) {
+        if let Some(ref p) = self.0 {
+            let _ = fs::remove_dir_all(p);
+        }
+    }
+}
+
+fn git_cmd() -> Command {
+    let mut cmd = Command::new("git");
+    cmd.env("SSH_AUTH_SOCK", "")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("OF_AUTOMATION", "1")
+        .args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "protocol.ext.allow=never",
+        ]);
+    cmd
+}
+
+fn run_git_capture(mut cmd: Command, context_msg: &str) -> Result<String> {
+    let out = cmd
+        .output()
+        .with_context(|| format!("failed to run git ({context_msg})"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let detail = if !stderr.is_empty() { stderr } else { stdout };
+        bail!("git {context_msg} failed: {detail}");
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+fn build_git_source_json(
+    url: &str,
+    rev: &str,
+    tag: Option<&str>,
+    branch: Option<&str>,
+    subdir: Option<&str>,
+    cached_pkg_dir: &Path,
+) -> Value {
+    let mut src = Map::new();
+    src.insert("git".into(), Value::String(url.to_string()));
+    src.insert("rev".into(), Value::String(rev.to_string()));
+    if let Some(t) = tag {
+        src.insert("tag".into(), Value::String(t.to_string()));
+    }
+    if let Some(b) = branch {
+        src.insert("branch".into(), Value::String(b.to_string()));
+    }
+    if let Some(sd) = subdir {
+        src.insert("subdir".into(), Value::String(sd.to_string()));
+    }
+    src.insert(
+        "path".into(),
+        Value::String(cached_pkg_dir.display().to_string()),
+    );
+    Value::Object(src)
+}
+
+fn resolve_git_package(
+    cache_root: &Path,
+    name: &str,
+    url: &str,
+    tag: Option<&str>,
+    rev: Option<&str>,
+    branch: Option<&str>,
+    subdir: Option<&str>,
+) -> Result<(PathBuf, Value)> {
+    if !valid_pkg_name(name) {
+        bail!("Benchfile: invalid package name {name:?}");
+    }
+    validate_git_url(url)?;
+    if let Some(t) = tag {
+        validate_git_ref("tag", t)?;
+    }
+    if let Some(b) = branch {
+        validate_git_ref("branch", b)?;
+    }
+    let rev_norm = match rev {
+        Some(r) => Some(validate_git_sha(r)?),
+        None => None,
+    };
+    if branch.is_some() && (tag.is_some() || rev_norm.is_some()) {
+        bail!("Benchfile: {name} cannot combine branch with tag or rev");
+    }
+    if let Some(sd) = subdir {
+        let _ = safe_join_rel(Path::new("."), sd)?;
+    }
+
+    let pkg_cache_parent = cache_root.join(name);
+
+    // Offline cache hit for pinned 40-hex `rev`: never touch git/network if already cached!
+    if let Some(ref pinned_rev) = rev_norm {
+        let rev_dir = pkg_cache_parent.join(pinned_rev);
+        let candidate = match subdir {
+            Some(sd) => safe_join_rel(&rev_dir, sd)?,
+            None => rev_dir,
+        };
+        if candidate.join("Benchfile.spec").is_file() {
+            let canon = fs::canonicalize(&candidate).unwrap_or(candidate);
+            let src = build_git_source_json(url, pinned_rev, tag, branch, subdir, &canon);
+            return Ok((canon, src));
+        }
+    }
+
+    fs::create_dir_all(&pkg_cache_parent).with_context(|| {
+        format!(
+            "creating bench cache directory {}",
+            pkg_cache_parent.display()
+        )
+    })?;
+    let tmp_dir = pkg_cache_parent.join(format!(
+        ".tmp-{}-{}",
+        std::process::id(),
+        uuid::Uuid::now_v7()
+    ));
+    fs::create_dir_all(&tmp_dir)?;
+    let mut cleanup = TmpDirGuard::new(tmp_dir.clone());
+
+    let resolved_sha = if let Some(t) = tag {
+        let mut init = git_cmd();
+        init.args(["init", "-q"]).arg(&tmp_dir);
+        run_git_capture(init, "init")?;
+
+        let mut fetch = git_cmd();
+        fetch.arg("-C").arg(&tmp_dir).args([
+            "fetch",
+            "--depth",
+            "1",
+            "--no-tags",
+            "--",
+            url,
+            &format!("refs/tags/{t}"),
+        ]);
+        run_git_capture(fetch, &format!("fetch tag {t:?}"))?;
+
+        let mut rp = git_cmd();
+        rp.arg("-C")
+            .arg(&tmp_dir)
+            .args(["rev-parse", "--verify", "FETCH_HEAD^{commit}"]);
+        let sha = validate_git_sha(&run_git_capture(rp, "rev-parse FETCH_HEAD")?)?;
+        if let Some(ref expected) = rev_norm {
+            if &sha != expected {
+                bail!(
+                    "Benchfile: {name} tag {t:?} resolved to {sha}, which does not match pinned rev {expected}"
+                );
+            }
+        }
+        sha
+    } else if let Some(ref pinned_rev) = rev_norm {
+        let mut init = git_cmd();
+        init.args(["init", "-q"]).arg(&tmp_dir);
+        run_git_capture(init, "init")?;
+
+        let mut fetch = git_cmd();
+        fetch.arg("-C").arg(&tmp_dir).args([
+            "fetch",
+            "--depth",
+            "1",
+            "--no-tags",
+            "--",
+            url,
+            pinned_rev,
+        ]);
+        if run_git_capture(fetch, &format!("fetch rev {pinned_rev}")).is_ok() {
+            let mut rp = git_cmd();
+            rp.arg("-C")
+                .arg(&tmp_dir)
+                .args(["rev-parse", "--verify", "FETCH_HEAD^{commit}"]);
+            let sha = validate_git_sha(&run_git_capture(rp, "rev-parse FETCH_HEAD")?)?;
+            if &sha != pinned_rev {
+                bail!("Benchfile: {name} fetched {sha}, expected {pinned_rev}");
+            }
+            sha
+        } else {
+            // Fallback when server/local bare repo refuses unadvertised SHA in shallow fetch
+            let _ = fs::remove_dir_all(&tmp_dir);
+            let mut clone = git_cmd();
+            clone
+                .args(["clone", "--no-checkout", "-q", "--", url])
+                .arg(&tmp_dir);
+            run_git_capture(clone, &format!("clone for rev {pinned_rev}"))?;
+
+            let mut rp = git_cmd();
+            rp.arg("-C").arg(&tmp_dir).args([
+                "rev-parse",
+                "--verify",
+                &format!("{pinned_rev}^{{commit}}"),
+            ]);
+            let sha = validate_git_sha(&run_git_capture(rp, "rev-parse pinned rev")?)?;
+            if &sha != pinned_rev {
+                bail!("Benchfile: {name} resolved {sha}, expected {pinned_rev}");
+            }
+            sha
+        }
+    } else if let Some(b) = branch {
+        let mut init = git_cmd();
+        init.args(["init", "-q"]).arg(&tmp_dir);
+        run_git_capture(init, "init")?;
+
+        let mut fetch = git_cmd();
+        fetch.arg("-C").arg(&tmp_dir).args([
+            "fetch",
+            "--depth",
+            "1",
+            "--no-tags",
+            "--",
+            url,
+            &format!("refs/heads/{b}"),
+        ]);
+        run_git_capture(fetch, &format!("fetch branch {b:?}"))?;
+
+        let mut rp = git_cmd();
+        rp.arg("-C")
+            .arg(&tmp_dir)
+            .args(["rev-parse", "--verify", "FETCH_HEAD^{commit}"]);
+        validate_git_sha(&run_git_capture(rp, "rev-parse FETCH_HEAD")?)?
+    } else {
+        let mut init = git_cmd();
+        init.args(["init", "-q"]).arg(&tmp_dir);
+        run_git_capture(init, "init")?;
+
+        let mut fetch = git_cmd();
+        fetch.arg("-C").arg(&tmp_dir).args([
+            "fetch",
+            "--depth",
+            "1",
+            "--no-tags",
+            "--",
+            url,
+            "HEAD",
+        ]);
+        run_git_capture(fetch, "fetch HEAD")?;
+
+        let mut rp = git_cmd();
+        rp.arg("-C")
+            .arg(&tmp_dir)
+            .args(["rev-parse", "--verify", "FETCH_HEAD^{commit}"]);
+        validate_git_sha(&run_git_capture(rp, "rev-parse FETCH_HEAD")?)?
+    };
+
+    let rev_dir = pkg_cache_parent.join(&resolved_sha);
+    let existing_pkg = match subdir {
+        Some(sd) => safe_join_rel(&rev_dir, sd).ok(),
+        None => Some(rev_dir.clone()),
+    };
+    if let Some(ref existing) = existing_pkg {
+        if existing.join("Benchfile.spec").is_file() {
+            let canon = fs::canonicalize(existing).unwrap_or_else(|_| existing.clone());
+            let src = build_git_source_json(url, &resolved_sha, tag, branch, subdir, &canon);
+            return Ok((canon, src));
+        }
+    }
+
+    let mut checkout = git_cmd();
+    checkout.arg("-C").arg(&tmp_dir).args([
+        "-c",
+        "advice.detachedHead=false",
+        "checkout",
+        "-q",
+        "--detach",
+        &resolved_sha,
+    ]);
+    run_git_capture(checkout, &format!("checkout {resolved_sha}"))?;
+
+    let dot_git = tmp_dir.join(".git");
+    if dot_git.exists() {
+        fs::remove_dir_all(&dot_git)
+            .with_context(|| format!("removing .git from {}", tmp_dir.display()))?;
+    }
+
+    let staged_pkg = match subdir {
+        Some(sd) => safe_join_rel(&tmp_dir, sd)?,
+        None => tmp_dir.clone(),
+    };
+    let staged_spec = safe_join_rel(&staged_pkg, "Benchfile.spec")?;
+    if !staged_spec.is_file() {
+        bail!(
+            "Benchfile: git package {name:?} ({url} @ {resolved_sha}) is missing Benchfile.spec"
+        );
+    }
+
+    match fs::rename(&tmp_dir, &rev_dir) {
+        Ok(()) => cleanup.disarm(),
+        Err(e) => {
+            let raced = match subdir {
+                Some(sd) => safe_join_rel(&rev_dir, sd).ok(),
+                None => Some(rev_dir.clone()),
+            };
+            if !raced
+                .as_ref()
+                .map(|p| p.join("Benchfile.spec").is_file())
+                .unwrap_or(false)
+            {
+                return Err(anyhow!(
+                    "moving cached git package into {}: {e}",
+                    rev_dir.display()
+                ));
+            }
+        }
+    }
+
+    let final_pkg = match subdir {
+        Some(sd) => safe_join_rel(&rev_dir, sd)?,
+        None => rev_dir,
+    };
+    let canon = fs::canonicalize(&final_pkg).unwrap_or(final_pkg);
+    let src = build_git_source_json(url, &resolved_sha, tag, branch, subdir, &canon);
+    Ok((canon, src))
+}
+
+fn opt_str_field(body: &Value, pkg: &str, field: &str) -> Result<Option<String>> {
+    match body.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.clone())),
+        Some(_) => bail!("Benchfile: {pkg}.{field} must be a string"),
+    }
+}
+
+/// Package source declaration for `Benchfile` upsert (`of-rs bench add`).
+#[derive(Debug, Clone)]
+pub enum BenchPackageDecl {
+    Local {
+        path: String,
+    },
+    Git {
+        url: String,
+        tag: Option<String>,
+        rev: Option<String>,
+        branch: Option<String>,
+        subdir: Option<String>,
+    },
+}
+
+fn lua_escape_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\0' => out.push_str("\\0"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn render_package_block(name: &str, decl: &BenchPackageDecl) -> Result<String> {
+    if !valid_pkg_name(name) {
+        bail!("invalid package name {name:?}");
+    }
+    let mut lines = vec![format!("package \"{}\" {{", lua_escape_string(name))];
+    match decl {
+        BenchPackageDecl::Local { path } => {
+            if path.trim().is_empty() {
+                bail!("package {name:?}: path cannot be empty");
+            }
+            lines.push(format!("  path = \"{}\",", lua_escape_string(path)));
+        }
+        BenchPackageDecl::Git {
+            url,
+            tag,
+            rev,
+            branch,
+            subdir,
+        } => {
+            validate_git_url(url)?;
+            if let Some(ref t) = tag {
+                validate_git_ref("tag", t)?;
+            }
+            if let Some(ref b) = branch {
+                validate_git_ref("branch", b)?;
+            }
+            let rev_norm = match rev {
+                Some(ref r) => Some(validate_git_sha(r)?),
+                None => None,
+            };
+            if branch.is_some() && (tag.is_some() || rev_norm.is_some()) {
+                bail!("package {name:?}: cannot combine branch with tag or rev");
+            }
+            if let Some(ref sd) = subdir {
+                let _ = safe_join_rel(Path::new("."), sd)?;
+            }
+            lines.push(format!("  git = \"{}\",", lua_escape_string(url)));
+            if let Some(ref t) = tag {
+                lines.push(format!("  tag = \"{}\",", lua_escape_string(t)));
+            }
+            if let Some(ref r) = rev_norm {
+                lines.push(format!("  rev = \"{}\",", lua_escape_string(r)));
+            }
+            if let Some(ref b) = branch {
+                lines.push(format!("  branch = \"{}\",", lua_escape_string(b)));
+            }
+            if let Some(ref sd) = subdir {
+                lines.push(format!("  subdir = \"{}\",", lua_escape_string(sd)));
+            }
+        }
+    }
+    lines.push("}".into());
+    Ok(lines.join("\n"))
+}
+
+fn is_lua_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn skip_ws_and_comments(bytes: &[u8], mut i: usize) -> usize {
+    let n = bytes.len();
+    loop {
+        while i < n && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i + 1 < n && bytes[i] == b'-' && bytes[i + 1] == b'-' {
+            if i + 3 < n && bytes[i + 2] == b'[' && bytes[i + 3] == b'[' {
+                i += 4;
+                while i + 1 < n && !(bytes[i] == b']' && bytes[i + 1] == b']') {
+                    i += 1;
+                }
+                i = (i + 2).min(n);
+            } else {
+                i += 2;
+                while i < n && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        break;
+    }
+    i
+}
+
+fn parse_lua_quoted_string(bytes: &[u8], start: usize) -> Option<(String, usize)> {
+    let n = bytes.len();
+    if start >= n || (bytes[start] != b'"' && bytes[start] != b'\'') {
+        return None;
+    }
+    let quote = bytes[start];
+    let mut i = start + 1;
+    let mut val = String::new();
+    while i < n {
+        let b = bytes[i];
+        if b == b'\\' && i + 1 < n {
+            i += 1;
+            match bytes[i] {
+                b'n' => val.push('\n'),
+                b'r' => val.push('\r'),
+                b't' => val.push('\t'),
+                other => val.push(other as char),
+            }
+            i += 1;
+        } else if b == quote {
+            return Some((val, i + 1));
+        } else {
+            val.push(b as char);
+            i += 1;
+        }
+    }
+    None
+}
+
+fn skip_lua_table(bytes: &[u8], start: usize) -> Option<usize> {
+    let n = bytes.len();
+    if start >= n || bytes[start] != b'{' {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut i = start;
+    while i < n {
+        if i + 1 < n && bytes[i] == b'-' && bytes[i + 1] == b'-' {
+            i = skip_ws_and_comments(bytes, i);
+            continue;
+        }
+        if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let (_, next) = parse_lua_quoted_string(bytes, i)?;
+            i = next;
+            continue;
+        }
+        if bytes[i] == b'{' {
+            depth += 1;
+        } else if bytes[i] == b'}' {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i + 1);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_package_block_spans(src: &str, target_name: &str) -> Vec<(usize, usize)> {
+    let bytes = src.as_bytes();
+    let n = bytes.len();
+    let mut spans = Vec::new();
+    let mut i = 0;
+    while i < n {
+        if i + 1 < n && bytes[i] == b'-' && bytes[i + 1] == b'-' {
+            i = skip_ws_and_comments(bytes, i);
+            continue;
+        }
+        if bytes[i] == b'"' || bytes[i] == b'\'' {
+            if let Some((_, next)) = parse_lua_quoted_string(bytes, i) {
+                i = next;
+                continue;
+            }
+            break;
+        }
+        let prev_ok = i == 0 || !is_lua_ident_byte(bytes[i - 1]);
+        if prev_ok
+            && bytes[i..].starts_with(b"package")
+            && (i + 7 == n || !is_lua_ident_byte(bytes[i + 7]))
+        {
+            let start = i;
+            let mut j = skip_ws_and_comments(bytes, i + 7);
+            let mut has_paren = false;
+            if j < n && bytes[j] == b'(' {
+                has_paren = true;
+                j = skip_ws_and_comments(bytes, j + 1);
+            }
+            if let Some((pkg_name, after_str)) = parse_lua_quoted_string(bytes, j) {
+                let mut k = skip_ws_and_comments(bytes, after_str);
+                if has_paren && k < n && bytes[k] == b',' {
+                    k = skip_ws_and_comments(bytes, k + 1);
+                }
+                if let Some(after_tbl) = skip_lua_table(bytes, k) {
+                    let mut end = after_tbl;
+                    if has_paren {
+                        let m = skip_ws_and_comments(bytes, after_tbl);
+                        if m < n && bytes[m] == b')' {
+                            end = m + 1;
+                        }
+                    }
+                    if pkg_name == target_name {
+                        spans.push((start, end));
+                    }
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    spans
+}
+
+/// Read an optional `source { git_host = "..." }` base URL from `Benchfile`.
+pub fn read_benchfile_git_host(project: &Path) -> Option<String> {
+    let bf_path = safe_join_rel(project, "Benchfile").ok()?;
+    let raw = read_regular_string(&bf_path, FILE_MAX).ok()?;
+    let bf = eval_dsl(&raw, "Benchfile", &["source", "package"], &[]).ok()?;
+    for d in bf["decls"].as_array().into_iter().flatten() {
+        if d["word"].as_str() == Some("source") {
+            if let Some(h) = d["body"]["git_host"].as_str() {
+                let trimmed = h.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Insert or replace `package "<name>" { ... }` in `<project>/Benchfile`, returning the previous file content
+/// (`None` if `Benchfile` did not exist yet) so callers can roll back on install failure.
+pub fn upsert_benchfile_package(
+    project: &Path,
+    name: &str,
+    decl: &BenchPackageDecl,
+) -> Result<Option<String>> {
+    let project = fs::canonicalize(project)?;
+    let bf_path = safe_join_rel(&project, "Benchfile")?;
+    let prev = if bf_path.exists() {
+        Some(read_regular_string(&bf_path, FILE_MAX)?)
+    } else {
+        None
+    };
+    let existing = prev.as_deref().unwrap_or("");
+    let block = render_package_block(name, decl)?;
+
+    let spans = find_package_block_spans(existing, name);
+    let mut updated = if !spans.is_empty() {
+        let mut out = String::with_capacity(existing.len() + block.len());
+        let mut cursor = 0usize;
+        for (idx, &(start, end)) in spans.iter().enumerate() {
+            out.push_str(&existing[cursor..start]);
+            if idx == 0 {
+                out.push_str(&block);
+            }
+            cursor = end;
+        }
+        out.push_str(&existing[cursor..]);
+        out
+    } else if existing.trim().is_empty() {
+        format!("{block}\n")
+    } else {
+        let mut out = existing.to_string();
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        if !out.ends_with("\n\n") {
+            out.push('\n');
+        }
+        out.push_str(&block);
+        out.push('\n');
+        out
+    };
+    if !updated.ends_with('\n') {
+        updated.push('\n');
+    }
+
+    // Verify the resulting Benchfile parses cleanly in the closed DSL VM before touching disk
+    let _ = eval_dsl(&updated, "Benchfile", &["source", "package"], &[])?;
+
+    let tmp = project.join(format!(
+        ".Benchfile.{}.{}.tmp",
+        std::process::id(),
+        uuid::Uuid::now_v7()
+    ));
+    fs::write(&tmp, &updated)?;
+    fs::rename(&tmp, &bf_path)?;
+    Ok(prev)
+}
+
+fn scaffold_missing_generators(project: &Path, pkg_dir: &Path) -> Result<()> {
+    let gens_dir = pkg_dir.join("generators");
+    if !gens_dir.is_dir() {
+        return Ok(());
+    }
+    let mut gen_entries: Vec<PathBuf> = fs::read_dir(&gens_dir)?
+        .filter_map(|e| e.ok().map(|x| x.path()))
+        .filter(|p| p.is_dir())
+        .collect();
+    gen_entries.sort();
+
+    fn copy_tree_if_missing(src_root: &Path, cur: &Path, project: &Path) -> Result<()> {
+        let mut entries: Vec<fs::DirEntry> = fs::read_dir(cur)?.filter_map(|e| e.ok()).collect();
+        entries.sort_by_key(|e| e.file_name());
+        for ent in entries {
+            let p = ent.path();
+            let ft = ent.file_type()?;
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                copy_tree_if_missing(src_root, &p, project)?;
+            } else if ft.is_file() {
+                let rel = p.strip_prefix(src_root)?;
+                if rel.components().any(|c| {
+                    matches!(
+                        c,
+                        std::path::Component::ParentDir | std::path::Component::RootDir
+                    )
+                }) {
+                    continue;
+                }
+                let dst = project.join(rel);
+                if !dst.exists() {
+                    if let Some(parent) = dst.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
+                    fs::copy(&p, &dst)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    for g in gen_entries {
+        copy_tree_if_missing(&g, &g, project)?;
+    }
+    Ok(())
+}
+
 /// Resolve all explicit + transitive packages, statically verify everything, and optionally write `Benchfile.lock`.
 pub fn install_or_validate(project: &Path, write: bool) -> Result<Vec<String>> {
+    install_or_validate_with_cache(project, write, None)
+}
+
+/// Like `install_or_validate`, with an optional explicit Git package cache directory override.
+pub fn install_or_validate_with_cache(
+    project: &Path,
+    write: bool,
+    cache_root_override: Option<&Path>,
+) -> Result<Vec<String>> {
     let project = fs::canonicalize(project)?;
     let bf_path = safe_join_rel(&project, "Benchfile")?;
     let raw_bf = read_regular_string(&bf_path, FILE_MAX)?;
     let bf = eval_dsl(&raw_bf, "Benchfile", &["source", "package"], &[])?;
+    let cache_root = cache_root_override
+        .map(PathBuf::from)
+        .unwrap_or_else(bench_cache_root);
 
     let mut roots: Vec<PathBuf> = Vec::new();
-    // (abs_folder, stored_source_path, is_transitive)
-    let mut pkg_paths: BTreeMap<String, (PathBuf, String, bool)> = BTreeMap::new();
+    // (abs_folder, locked_source_json, is_transitive)
+    let mut pkg_paths: BTreeMap<String, (PathBuf, Value, bool)> = BTreeMap::new();
     let mut queue: VecDeque<String> = VecDeque::new();
 
     for d in bf["decls"].as_array().into_iter().flatten() {
@@ -659,16 +1428,52 @@ pub fn install_or_validate(project: &Path, write: bool) -> Result<Vec<String>> {
                 }
             }
             Some("package") => {
-                let name = d["name"].as_str().ok_or_else(|| anyhow!("Benchfile: package needs a name"))?.to_string();
-                if !valid_pkg_name(&name) { bail!("Benchfile: invalid package name {name:?}"); }
-                let p = d["body"]["path"].as_str().ok_or_else(|| anyhow!("Benchfile: {name} needs path = ..."))?;
-                let pb = PathBuf::from(p);
-                let full = if pb.is_absolute() { pb } else { project.join(pb) };
-                if let Some(parent) = full.parent() {
-                    if !roots.iter().any(|r| r == parent) { roots.push(parent.to_path_buf()); }
+                let name = d["name"]
+                    .as_str()
+                    .ok_or_else(|| anyhow!("Benchfile: package needs a name"))?
+                    .to_string();
+                if !valid_pkg_name(&name) {
+                    bail!("Benchfile: invalid package name {name:?}");
                 }
-                pkg_paths.insert(name.clone(), (full, p.to_string(), false));
-                queue.push_back(name);
+                let body = &d["body"];
+                let path_opt = opt_str_field(body, &name, "path")?;
+                let git_opt = opt_str_field(body, &name, "git")?;
+                match (path_opt, git_opt) {
+                    (Some(_), Some(_)) => {
+                        bail!("Benchfile: {name} cannot specify both path and git");
+                    }
+                    (None, None) => {
+                        bail!("Benchfile: {name} needs path = ... or git = ...");
+                    }
+                    (Some(p), None) => {
+                        let pb = PathBuf::from(&p);
+                        let full = if pb.is_absolute() { pb } else { project.join(pb) };
+                        if let Some(parent) = full.parent() {
+                            if !roots.iter().any(|r| r == parent) {
+                                roots.push(parent.to_path_buf());
+                            }
+                        }
+                        pkg_paths.insert(name.clone(), (full, json!({ "path": p }), false));
+                        queue.push_back(name);
+                    }
+                    (None, Some(git_url)) => {
+                        let tag = opt_str_field(body, &name, "tag")?;
+                        let rev = opt_str_field(body, &name, "rev")?;
+                        let branch = opt_str_field(body, &name, "branch")?;
+                        let subdir = opt_str_field(body, &name, "subdir")?;
+                        let (full, source_val) = resolve_git_package(
+                            &cache_root,
+                            &name,
+                            &git_url,
+                            tag.as_deref(),
+                            rev.as_deref(),
+                            branch.as_deref(),
+                            subdir.as_deref(),
+                        )?;
+                        pkg_paths.insert(name.clone(), (full, source_val, false));
+                        queue.push_back(name);
+                    }
+                }
             }
             _ => {}
         }
@@ -692,7 +1497,7 @@ pub fn install_or_validate(project: &Path, write: bool) -> Result<Vec<String>> {
                 let cand = root.join(dep_name);
                 if cand.join("Benchfile.spec").is_file() {
                     let stored = cand.display().to_string();
-                    pkg_paths.insert(dep_name.to_string(), (cand, stored, true));
+                    pkg_paths.insert(dep_name.to_string(), (cand, json!({ "path": stored }), true));
                     queue.push_back(dep_name.to_string());
                     break;
                 }
@@ -741,6 +1546,17 @@ pub fn install_or_validate(project: &Path, write: bool) -> Result<Vec<String>> {
     let names: Vec<String> = specs.keys().cloned().collect();
     for n in &names { visit(n, &edges, &mut state, &mut order)?; }
 
+    // On `install` (write=true), copy any missing generator templates shipped by resolved packages
+    // (never overwriting existing project files), so `bench add` / `bench install` work out of the box
+    // for standalone packages that declare `expects` + `generators/`.
+    if write {
+        for name in &order {
+            if let Some((folder, _, _)) = pkg_paths.get(name) {
+                scaffold_missing_generators(&project, folder)?;
+            }
+        }
+    }
+
     // Validate objects, method metadata, expects, settings, configs, and extensions even on `validate` (write=false)!
     let org_objects = parse_and_verify_objects(&project)?;
     let mut locked_pkgs = Map::new();
@@ -748,7 +1564,7 @@ pub fn install_or_validate(project: &Path, write: bool) -> Result<Vec<String>> {
 
     for name in &order {
         if !seen.insert(name.clone()) { continue; }
-        let (folder, stored_path, is_trans) = &pkg_paths[name];
+        let (folder, source_val, is_trans) = &pkg_paths[name];
         let spec = &specs[name];
         let files = walk_regular_files(folder)?;
         let digest = tree_digest(&files);
@@ -783,7 +1599,7 @@ pub fn install_or_validate(project: &Path, write: bool) -> Result<Vec<String>> {
 
         let mut entry = Map::new();
         entry.insert("version".into(), spec["version"].clone());
-        entry.insert("source".into(), json!({ "path": stored_path }));
+        entry.insert("source".into(), source_val.clone());
         entry.insert("digest".into(), Value::String(digest));
         entry.insert("files".into(), serde_json::to_value(&files)?);
         if *is_trans { entry.insert("transitive".into(), Value::Bool(true)); }
@@ -901,17 +1717,23 @@ pub fn check_lock(project: &Path) -> Result<Vec<Value>> {
                     .and_then(|v| v.as_object())
                     .map(|m| m.iter().filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string()))).collect())
                     .unwrap_or_default();
-                let now_files = walk_regular_files(&pkg_dir).unwrap_or_default();
-                let mut all_keys: HashSet<&String> = locked_files.keys().collect();
-                all_keys.extend(now_files.keys());
-                let mut sorted_keys: Vec<&String> = all_keys.into_iter().collect();
-                sorted_keys.sort();
-                for rel in sorted_keys {
-                    match (locked_files.get(rel), now_files.get(rel)) {
-                        (Some(a), Some(b)) if a == b => {}
-                        (None, Some(_)) => drift.push(json!({ "package": pkg, "file": rel, "reason": "untracked file added since install" })),
-                        (Some(_), None) => drift.push(json!({ "package": pkg, "file": rel, "reason": "package file removed since install" })),
-                        _ => drift.push(json!({ "package": pkg, "file": rel, "reason": "package file changed since install" })),
+                match walk_regular_files(&pkg_dir) {
+                    Err(e) => {
+                        drift.push(json!({ "package": pkg, "file": "", "reason": e.to_string() }));
+                    }
+                    Ok(now_files) => {
+                        let mut all_keys: HashSet<&String> = locked_files.keys().collect();
+                        all_keys.extend(now_files.keys());
+                        let mut sorted_keys: Vec<&String> = all_keys.into_iter().collect();
+                        sorted_keys.sort();
+                        for rel in sorted_keys {
+                            match (locked_files.get(rel), now_files.get(rel)) {
+                                (Some(a), Some(b)) if a == b => {}
+                                (None, Some(_)) => drift.push(json!({ "package": pkg, "file": rel, "reason": "untracked file added since install" })),
+                                (Some(_), None) => drift.push(json!({ "package": pkg, "file": rel, "reason": "package file removed since install" })),
+                                _ => drift.push(json!({ "package": pkg, "file": rel, "reason": "package file changed since install" })),
+                            }
+                        }
                     }
                 }
             }
@@ -1002,4 +1824,308 @@ pub fn check_lock(project: &Path) -> Result<Vec<Value>> {
         }
     }
     Ok(drift)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{collect_verified_lib_sources, eval_call};
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new(label: &str) -> Self {
+            let p = std::env::temp_dir().join(format!(
+                "of-bench-test-{label}-{}-{}",
+                std::process::id(),
+                uuid::Uuid::now_v7()
+            ));
+            fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn run_test_git(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .env("SSH_AUTH_SOCK", "")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_AUTHOR_NAME", "Bench Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Bench Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .expect("git invocation");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// Create a local bare `file://` git repository with a valid Bench package and annotated tag `v0.1.0`.
+    /// Returns `(bare_repo_path, file_url, commit_sha)`.
+    fn make_bare_pkg_repo(base: &Path, pkg_name: &str, subdir: Option<&str>) -> (PathBuf, String, String) {
+        let work = base.join(format!("work-{pkg_name}"));
+        let bare = base.join(format!("{pkg_name}.git"));
+        fs::create_dir_all(&work).unwrap();
+        fs::create_dir_all(&bare).unwrap();
+        run_test_git(&bare, &["init", "--bare", "-q"]);
+        run_test_git(&work, &["init", "-q", "-b", "main"]);
+
+        let pkg_root = match subdir {
+            Some(sd) => work.join(sd),
+            None => work.clone(),
+        };
+        fs::create_dir_all(pkg_root.join("lib")).unwrap();
+        fs::write(
+            pkg_root.join("Benchfile.spec"),
+            format!(
+                "package {{\n  name = \"{pkg_name}\",\n  version = \"0.1.0\",\n  main = \"main.lua\",\n}}\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            pkg_root.join("main.lua"),
+            "-- test package manifest\n",
+        )
+        .unwrap();
+        fs::write(
+            pkg_root.join("lib/greet.lua"),
+            "return { hello = function(who) return \"hi \" .. tostring(who) end }\n",
+        )
+        .unwrap();
+
+        run_test_git(&work, &["add", "."]);
+        run_test_git(&work, &["commit", "-q", "-m", "initial package"]);
+        let sha = run_test_git(&work, &["rev-parse", "HEAD"]);
+        run_test_git(&work, &["tag", "-a", "v0.1.0", "-m", "release v0.1.0"]);
+        run_test_git(&work, &["push", "-q", bare.to_str().unwrap(), "main", "--tags"]);
+
+        let canon_bare = fs::canonicalize(&bare).unwrap();
+        let url = format!("file://{}", canon_bare.display());
+        (canon_bare, url, sha)
+    }
+
+    #[test]
+    fn git_tag_install_caches_seals_and_checks_offline() {
+        let td = TestDir::new("git-tag");
+        let (bare, url, expected_sha) = make_bare_pkg_repo(td.path(), "demo-pkg", None);
+        let cache = td.path().join("cache");
+        let proj = td.path().join("proj");
+        fs::create_dir_all(&proj).unwrap();
+        fs::write(
+            proj.join("Benchfile"),
+            format!("package \"demo-pkg\" {{\n  git = \"{url}\",\n  tag = \"v0.1.0\",\n}}\n"),
+        )
+        .unwrap();
+
+        let order = install_or_validate_with_cache(&proj, true, Some(&cache)).unwrap();
+        assert_eq!(order, vec!["demo-pkg"]);
+
+        let lock = read_lock(&proj).unwrap();
+        let src = &lock["demo-pkg"]["source"];
+        assert_eq!(src["git"].as_str(), Some(url.as_str()));
+        assert_eq!(src["rev"].as_str(), Some(expected_sha.as_str()));
+        assert_eq!(src["tag"].as_str(), Some("v0.1.0"));
+        let cached_path = PathBuf::from(src["path"].as_str().unwrap());
+        assert!(cached_path.is_dir());
+        assert!(!cached_path.join(".git").exists(), ".git must be stripped from cache");
+        assert!(lock["demo-pkg"]["files"]["lib/greet.lua"].as_str().unwrap().starts_with("sha256:"));
+
+        // Delete remote bare repo to prove check_lock + runtime call work 100% offline
+        fs::remove_dir_all(&bare).unwrap();
+
+        let drift = check_lock(&proj).unwrap();
+        assert!(drift.is_empty(), "expected clean offline check, got: {drift:?}");
+
+        let files = collect_verified_lib_sources(&proj, &lock, "demo-pkg", "lib").unwrap();
+        let out = eval_call(
+            files,
+            "local g = require('lib.greet'); return { run = function(x) return g.hello(x) end }",
+            "run",
+            &[json!("world")],
+        )
+        .unwrap();
+        assert_eq!(out, json!("hi world"));
+    }
+
+    #[test]
+    fn git_cached_file_tamper_fails_check_lock() {
+        let td = TestDir::new("git-tamper");
+        let (_bare, url, _sha) = make_bare_pkg_repo(td.path(), "demo-pkg", None);
+        let cache = td.path().join("cache");
+        let proj = td.path().join("proj");
+        fs::create_dir_all(&proj).unwrap();
+        fs::write(
+            proj.join("Benchfile"),
+            format!("package \"demo-pkg\" {{\n  git = \"{url}\",\n  tag = \"v0.1.0\",\n}}\n"),
+        )
+        .unwrap();
+
+        install_or_validate_with_cache(&proj, true, Some(&cache)).unwrap();
+        let lock = read_lock(&proj).unwrap();
+        let cached_path = PathBuf::from(lock["demo-pkg"]["source"]["path"].as_str().unwrap());
+
+        // Tamper with a cached Lua file
+        let target = cached_path.join("lib/greet.lua");
+        let orig = fs::read_to_string(&target).unwrap();
+        fs::write(&target, "return { hello = function() return 'pwned' end }\n").unwrap();
+
+        let drift = check_lock(&proj).unwrap();
+        assert!(!drift.is_empty(), "tampered cached file must fail check_lock");
+        assert!(drift.iter().any(|d| d["file"].as_str() == Some("lib/greet.lua")));
+        assert!(collect_verified_lib_sources(&proj, &lock, "demo-pkg", "lib").is_err());
+
+        // Restore original content and add an untracked file
+        fs::write(&target, orig).unwrap();
+        assert!(check_lock(&proj).unwrap().is_empty());
+        fs::write(cached_path.join("lib/extra.lua"), "return {}\n").unwrap();
+        let drift2 = check_lock(&proj).unwrap();
+        assert!(drift2.iter().any(|d| d["file"].as_str() == Some("lib/extra.lua")));
+    }
+
+    #[test]
+    fn git_option_injection_url_and_refs_rejected() {
+        let td = TestDir::new("git-inject");
+        let cache = td.path().join("cache");
+        let proj = td.path().join("proj");
+        fs::create_dir_all(&proj).unwrap();
+        let marker = td.path().join("should-not-exist");
+
+        // Option injection in git URL
+        fs::write(
+            proj.join("Benchfile"),
+            format!(
+                "package \"bad-pkg\" {{\n  git = \"--upload-pack=touch {}\",\n  tag = \"v0.1.0\",\n}}\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        let err = install_or_validate_with_cache(&proj, true, Some(&cache)).unwrap_err();
+        assert!(err.to_string().contains("leading '-'"), "unexpected err: {err}");
+        assert!(!marker.exists(), "git option injection executed!");
+
+        // ext:: transport must be refused
+        assert!(validate_git_url("ext::sh -c id").is_err());
+
+        // Leading '-' in tag / branch must be refused
+        assert!(validate_git_ref("tag", "--all").is_err());
+        assert!(validate_git_ref("branch", "-f").is_err());
+
+        // Non-40-hex rev must be refused
+        assert!(validate_git_sha("deadbeef").is_err());
+        assert!(validate_git_sha("--upload-pack=foo").is_err());
+    }
+
+    #[test]
+    fn git_pinned_rev_reinstall_uses_cache_offline() {
+        let td = TestDir::new("git-rev");
+        let (bare, url, sha) = make_bare_pkg_repo(td.path(), "pin-pkg", None);
+        let cache = td.path().join("cache");
+        let proj = td.path().join("proj");
+        fs::create_dir_all(&proj).unwrap();
+        fs::write(
+            proj.join("Benchfile"),
+            format!("package \"pin-pkg\" {{\n  git = \"{url}\",\n  rev = \"{sha}\",\n}}\n"),
+        )
+        .unwrap();
+
+        install_or_validate_with_cache(&proj, true, Some(&cache)).unwrap();
+        assert!(check_lock(&proj).unwrap().is_empty());
+
+        // Delete the bare remote repo completely, then re-run bench install:
+        // pinned 40-hex rev MUST hit cache 100% offline!
+        fs::remove_dir_all(&bare).unwrap();
+        let order = install_or_validate_with_cache(&proj, true, Some(&cache)).unwrap();
+        assert_eq!(order, vec!["pin-pkg"]);
+        assert!(check_lock(&proj).unwrap().is_empty());
+    }
+
+    #[test]
+    fn git_subdir_install_and_lock_check() {
+        let td = TestDir::new("git-subdir");
+        let (_bare, url, sha) = make_bare_pkg_repo(td.path(), "sub-pkg", Some("pkgs/sub-pkg"));
+        let cache = td.path().join("cache");
+        let proj = td.path().join("proj");
+        fs::create_dir_all(&proj).unwrap();
+        fs::write(
+            proj.join("Benchfile"),
+            format!(
+                "package \"sub-pkg\" {{\n  git = \"{url}\",\n  tag = \"v0.1.0\",\n  subdir = \"pkgs/sub-pkg\",\n}}\n"
+            ),
+        )
+        .unwrap();
+
+        install_or_validate_with_cache(&proj, true, Some(&cache)).unwrap();
+        let lock = read_lock(&proj).unwrap();
+        assert_eq!(lock["sub-pkg"]["source"]["rev"].as_str(), Some(sha.as_str()));
+        assert_eq!(lock["sub-pkg"]["source"]["subdir"].as_str(), Some("pkgs/sub-pkg"));
+        assert!(check_lock(&proj).unwrap().is_empty());
+    }
+
+    #[test]
+    fn upsert_benchfile_package_creates_appends_and_replaces() {
+        let td = TestDir::new("upsert");
+        let proj = td.path();
+
+        // 1. Creates new Benchfile
+        let prev = upsert_benchfile_package(
+            proj,
+            "pkg-a",
+            &BenchPackageDecl::Local {
+                path: "../pkgs/pkg-a".into(),
+            },
+        )
+        .unwrap();
+        assert!(prev.is_none());
+
+        // 2. Appends second package with git + tag
+        let prev2 = upsert_benchfile_package(
+            proj,
+            "pkg-b",
+            &BenchPackageDecl::Git {
+                url: "https://example.org/org/pkg-b.git".into(),
+                tag: Some("v0.1.0".into()),
+                rev: None,
+                branch: None,
+                subdir: None,
+            },
+        )
+        .unwrap();
+        assert!(prev2.is_some());
+
+        // 3. Replaces existing package block cleanly while keeping other entries
+        upsert_benchfile_package(
+            proj,
+            "pkg-b",
+            &BenchPackageDecl::Git {
+                url: "https://example.org/org/pkg-b.git".into(),
+                tag: Some("v0.2.0".into()),
+                rev: None,
+                branch: None,
+                subdir: None,
+            },
+        )
+        .unwrap();
+
+        let content = fs::read_to_string(proj.join("Benchfile")).unwrap();
+        assert!(content.contains("package \"pkg-a\""));
+        assert!(content.contains("tag = \"v0.2.0\""));
+        assert!(!content.contains("v0.1.0"));
+        assert_eq!(content.matches("package \"pkg-b\"").count(), 1);
+    }
 }

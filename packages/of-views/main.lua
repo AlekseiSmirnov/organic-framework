@@ -1,0 +1,2 @@
+-- of-views: pure-Lua event-log folds, card projector, blocking-dialog detector, and pulse evaluator.
+-- Runtime modules live under lib/{folds,blocked,asks,pulse}.lua.

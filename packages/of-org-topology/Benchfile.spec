@@ -9,5 +9,4 @@ package {
 depends {
   "organic-framework ~> 1",
   "of-organizational-structure ~> 1",
-  "of-diagnose ~> 1",
 }

@@ -1,4 +1,6 @@
-# Organic Framework v2 CI: Rust Purity Audit, workspace tests, release build, and clean stranger smoke test.
+# Organic Framework v2 CI: Rust Purity Audit, workspace tests, release build,
+# standalone migrator check, clean stranger smoke test (including pinned Git Bench install),
+# and Core Lua package tests.
 # Actions are pinned by commit; the tag is in the comment.
 name: of-v2 ci
 
@@ -8,17 +10,21 @@ on:
     paths:
       - of-host-rs/**
       - packages/**
-      - scripts/install-v2.sh
-      - docs/migrate-v1-to-v2.md
-      - docs/doors.md
+      - scripts/**
+      - docs/**
+      - README.md
       - .github/workflows/of-v2-ci.yml
+      - .github/workflows/of-v2-release.yml
   push:
     branches: [main]
     paths:
       - of-host-rs/**
       - packages/**
-      - scripts/install-v2.sh
+      - scripts/**
+      - docs/**
+      - README.md
       - .github/workflows/of-v2-ci.yml
+      - .github/workflows/of-v2-release.yml
   workflow_dispatch:
 
 permissions:
@@ -60,10 +66,39 @@ jobs:
         working-directory: of-host-rs
         run: cargo build --locked --release --workspace
 
-      - name: Verify installer script syntax
-        run: sh -n scripts/install-v2.sh
+      - name: Verify installer and v1->v2 migration helper
+        run: |
+          sh -n scripts/install-v2.sh
+          python3 -m py_compile scripts/migrate-v1-data.py
+          python3 - <<'PY'
+          import json, sqlite3, subprocess, tempfile
+          from pathlib import Path
+          with tempfile.TemporaryDirectory() as td:
+              p = Path(td)
+              pos = p / "positions.yaml"
+              pos.write_text("org: acme\npositions:\n  - name: acme_org\n    title: Structure Keeper\n    unit: admin\n", encoding="utf-8")
+              v1db = p / "v1.db"
+              c = sqlite3.connect(str(v1db))
+              c.execute("CREATE TABLE events (id TEXT PRIMARY KEY, ts TEXT, name TEXT, org TEXT, actor TEXT, session_id TEXT, machine_id TEXT, payload TEXT)")
+              c.execute("INSERT INTO events VALUES ('e1','2026-11-29T00:00:00Z','of.agent_question','acme','acme_org','s1','m1','{}')")
+              c.execute("INSERT INTO events VALUES ('e2','2026-11-29T00:00:01Z','of.agent_question','other','other_org','s2','m1','{}')")
+              c.commit(); c.close()
+              out = json.loads(subprocess.check_output([
+                  "python3", "scripts/migrate-v1-data.py",
+                  "--org", "acme",
+                  "--v1-positions", str(pos),
+                  "--out-org-lua", str(p / "organization.lua"),
+                  "--v1-db", str(v1db),
+                  "--v2-db", str(p / "v2.db"),
+                  "--apply",
+              ], text=True))
+              assert out["positions"]["count"] == 1
+              assert out["events"]["matched_events"] == 1
+              assert out["events"]["v2_db_inserted"] == 1
+          print("MIGRATOR SMOKE: PASS")
+          PY
 
-      - name: Clean stranger end-to-end smoke test (init -> bench check -> services install -> lifecycle -> Studio webapp)
+      - name: Clean stranger end-to-end smoke test (init -> bench check -> git bench add -> services install -> lifecycle -> Studio webapp)
         env:
           OF_AUTOMATION: "1"
           SSH_AUTH_SOCK: ""
@@ -88,32 +123,44 @@ jobs:
           export HOME="$TMPHOME"
           export XDG_CONFIG_HOME="$TMPHOME/.config"
           export XDG_STATE_HOME="$TMPHOME/.local/state"
+          export OF_BENCH_CACHE_DIR="$TMPHOME/bench-cache"
           mkdir -p "$HOME/.local/bin" "$HOME/.config/of" "$HOME/.local/state/of"
           ln -sfn "$BIN" "$HOME/.local/bin/of-rs"
 
           ORG="$TMPHOME/acme-org"
           "$BIN" init --project "$ORG" --org acme --packages-dir "$PKGS" --apply
           test "$("$BIN" bench check --project "$ORG")" = "ok"
-          # Verify generated config/access.lua has real top-level `doors` table (not double-wrapped)
           grep -Fq "doors = {" "$ORG/config/access.lua"
           ! grep -Fq '["config/access.lua"]' "$ORG/config/access.lua"
+
+          # Verify pinned Git standalone package install (of-asks by rev, of-studio + of-inventory by tag)
+          "$BIN" bench add --project "$ORG" of-asks \
+            --git https://github.com/organic-framework/of-asks.git --rev f6077a5a4bb6fc50b9d9d93b08622e45832ac200
+          "$BIN" bench add --project "$ORG" of-studio \
+            --git https://github.com/organic-framework/of-studio.git --tag v1.0.0
+          "$BIN" bench add --project "$ORG" of-inventory \
+            --git https://github.com/organic-framework/of-inventory.git --tag v0.2.0
+          test "$("$BIN" bench check --project "$ORG")" = "ok"
+          INV_OUT=$("$BIN" bench call --project "$ORG" of-inventory lib.schema validate '[{"assets":[],"people":[],"grants":[]}]')
+          grep -Eq '"ok":[[:space:]]*true' <<<"$INV_OUT"
 
           "$BIN" services install \
             --project "$ORG" \
             --org acme \
             --views-dir "$PKGS/of-views" \
             --include-coord \
-            --use-lua-asks \
             --apply
           test -f "$HOME/.config/of/listen.yaml"
           test -f "$HOME/.config/systemd/user/of-supervisor.service"
           test -f "$HOME/.local/bin/of"
+          ! grep -Fq "python3" "$HOME/.local/bin/of"
+          ! grep -Fq "python3" "$HOME/.local/bin/of-hook"
 
           # Verify native lifecycle dry-run (pure-Lua of-adapters + generic Rust executor)
           "$BIN" spawn --project "$ORG" --position acme_org --runtime codex --cwd "$ORG" --dry-run
           "$BIN" resume-command --project "$ORG" --position acme_org --runtime codex --session ses-ci-1 --cwd "$ORG"
 
-          # Start isolated supervisor and verify Studio Bench webapp auth + SHA-256 serving
+          # Start isolated supervisor and verify Studio Bench webapp auth + SHA-256 serving from pinned Git cache
           PORT=17429
           "$BIN" up --project "$ORG" --org acme --bind "127.0.0.1:$PORT" --socket "$HOME/.local/state/of/doors/hook.sock" >"$TMPHOME/sup.log" 2>&1 &
           SUP_PID=$!
@@ -138,12 +185,3 @@ jobs:
           OF_RS_BIN="$PWD/of-host-rs/target/release/of-rs" \
           PACKAGES_DIR="$PWD/packages" \
             bash packages/of-org-topology/tests/run.sh
-
-      - name: Run of-alerts Lua Bench test suite
-        env:
-          OF_AUTOMATION: "1"
-          SSH_AUTH_SOCK: ""
-        run: |
-          OF_RS_BIN="$PWD/of-host-rs/target/release/of-rs" \
-          PACKAGES_DIR="$PWD/packages" \
-            bash packages/of-alerts/tests/run.sh

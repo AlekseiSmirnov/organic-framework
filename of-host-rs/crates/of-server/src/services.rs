@@ -19,13 +19,9 @@ pub struct ServicesInstallOpts {
     pub terminal_bin: Option<String>,
     pub views_dir: PathBuf,
     pub of_rs_bin: PathBuf,
-    pub legacy_dispatch: Option<PathBuf>,
-    pub legacy_step: Option<PathBuf>,
-    pub legacy_of_bin: Option<PathBuf>,
     pub home_dir: PathBuf,
     pub include_coord: bool,
     pub include_supervisor: bool,
-    pub use_lua_asks: bool,
     pub apply: bool,
     pub reload: bool,
 }
@@ -100,39 +96,11 @@ pub fn render_plan(opts: &ServicesInstallOpts) -> BTreeMap<PathBuf, (String, u32
         ));
     }
 
-    if opts.use_lua_asks {
-        listen_yaml.push_str(&format!(
-            "\nlua_views:\n  - name: asks\n    version: \"31\"\n    mode: card_view\n    script: {}\n    function: project_and_group\n    min_gap_s: 3\n    trigger_events:\n      - of.agent_question\n      - of.agent_question_answered\n      - of.permission_request\n      - of.permission_denied\n      - of.permission_resolved\n      - of.ask_withdrawn\n      - of.ask_amended\n      - of.ask_reassigned\n      - of.ask_escalated\n      - of.ask_ref\n      - of.decision_accepted\n      - of.agent_question_judged\n      - of.human_prompt\n      - of.turn_end\n      - of.session_end\n      - of.state_declared\n  - name: pulse\n    version: \"1\"\n    mode: pulse_eval\n    script: {}\n    function: evaluate\n    interval_s: 300\n",
-            asks_lua.display(),
-            pulse_lua.display()
-        ));
-    }
-
-    if let Some(ref step_py) = opts.legacy_step {
-        listen_yaml.push_str("\njobs:\n");
-        if !opts.use_lua_asks {
-            listen_yaml.push_str(&format!(
-                "  - name: asks\n    version: \"31\"\n    own_cursor: true\n    bump_views_seq: true\n    min_gap_s: 3\n    timeout_s: 60\n    trigger_events: [\"of.agent_question\", \"of.agent_question_answered\", \"of.permission_request\", \"of.ask_withdrawn\", \"of.ask_amended\", \"of.ask_reassigned\", \"of.ask_escalated\", \"of.ask_ref\", \"of.decision_accepted\", \"of.agent_question_judged\", \"of.human_prompt\", \"of.turn_end\", \"of.session_end\", \"of.state_declared\", \"of.redacted\"]\n    cmd: [\"/usr/bin/python3\", \"{}\", \"asks\"]\n    log_file: listen.log\n",
-                step_py.display()
-            ));
-        }
-        listen_yaml.push_str(&format!(
-            "  - name: waits\n    version: \"2\"\n    any_event: true\n    only_when_dirty: true\n    interval_s: 300\n    timeout_s: 120\n    cmd: [\"/usr/bin/python3\", \"{}\", \"waits\"]\n    log_file: listen.log\n",
-            step_py.display()
-        ));
-        if let Some(ref lbin) = opts.legacy_of_bin {
-            if !opts.use_lua_asks {
-                listen_yaml.push_str(&format!(
-                    "  - name: pulse\n    version: \"1\"\n    interval_s: 300\n    timeout_s: 280\n    cmd: [\"/usr/bin/python3\", \"{}\", \"pulse\", \"--quiet\"]\n    log_file: pulse.log\n",
-                    lbin.display()
-                ));
-            }
-            listen_yaml.push_str(&format!(
-                "  - name: archive\n    version: \"1\"\n    interval_s: 3600\n    nice: 15\n    timeout_s: 600\n    cmd: [\"/usr/bin/python3\", \"{}\", \"archive\", \"--quiet\", \"--budget\", \"60\"]\n    log_file: archive.log\n",
-                lbin.display()
-            ));
-        }
-    }
+    listen_yaml.push_str(&format!(
+        "\nlua_views:\n  - name: asks\n    version: \"31\"\n    mode: card_view\n    script: {}\n    function: project_and_group\n    min_gap_s: 3\n    trigger_events:\n      - of.agent_question\n      - of.agent_question_answered\n      - of.permission_request\n      - of.permission_denied\n      - of.permission_resolved\n      - of.ask_withdrawn\n      - of.ask_amended\n      - of.ask_reassigned\n      - of.ask_escalated\n      - of.ask_ref\n      - of.decision_accepted\n      - of.agent_question_judged\n      - of.human_prompt\n      - of.turn_end\n      - of.session_end\n      - of.state_declared\n  - name: pulse\n    version: \"1\"\n    mode: pulse_eval\n    script: {}\n    function: evaluate\n    interval_s: 300\n",
+        asks_lua.display(),
+        pulse_lua.display()
+    ));
     files.insert(cfg_dir.join("listen.yaml"), (listen_yaml, 0o600));
 
     let env_block = format!(
@@ -235,81 +203,20 @@ Type=oneshot\n{env_block}StandardOutput=append:{sd}/server-backup.log\nStandardE
 
     // 6. Native Rust wrapper shims (~/.local/bin/{of,of-hook,of-statusline})
     let of_wrapper_path = bin_dir.join("of");
-    let of_bak_path = bin_dir.join("of.pre-v2-bak");
-    let fallback_line = if let Some(p) = opts.legacy_dispatch.as_deref() {
-        format!("exec \"/usr/bin/python3\" \"{}\" \"of\" \"$@\"", p.display())
-    } else if let Some(p) = opts.legacy_of_bin.as_deref() {
-        if p == of_wrapper_path {
-            "echo \"of: legacy fallback points back to wrapper; pass --legacy-of-bin or --legacy-dispatch\" >&2; exit 1".to_string()
-        } else {
-            format!("exec \"{}\" \"$@\"", p.display())
-        }
-    } else {
-        format!(
-            "if [ -x \"{bak}\" ]; then exec \"{bak}\" \"$@\"; else echo \"of: unhandled subcommand '$1' (pass --legacy-of-bin or --legacy-dispatch to services install)\" >&2; exit 1; fi",
-            bak = of_bak_path.display()
-        )
-    };
     let of_shim = format!(
-        "#!/bin/sh\n# Native Rust fast-path dispatcher (generated by `of-rs services install`).\n\
-if [ \"${{OF_USE_PYTHON:-0}}\" != \"1\" ] && [ -x \"{of_rs}\" ]; then\n\
-  case \"$1\" in\n\
-    status)\n\
-      case \"$2\" in working|waiting|idle|done)\n\
-        use_rs=1; s=0; skip=0\n\
-        for a in \"$@\"; do\n\
-          if [ \"$s\" = \"0\" ]; then s=1; continue; fi\n\
-          if [ \"$skip\" = \"1\" ]; then skip=0; continue; fi\n\
-          case \"$a\" in --on|--from|--note|--answered|--done-task|--reopen-task|--org) skip=1 ;; --on=*|--from=*|--note=*|--answered=*|--done-task=*|--reopen-task=*|--org=*) ;; -*) use_rs=0 ;; esac\n\
-        done\n\
-        [ \"$use_rs\" = \"1\" ] && exec \"{of_rs}\" cli \"$@\" ;;\n\
-      esac ;;\n\
-    asks)\n\
-      use_rs=1; s=0\n\
-      for a in \"$@\"; do if [ \"$s\" = \"0\" ]; then s=1; continue; fi; case \"$a\" in --chat|--all|--org) ;; -*|answer|answered|withdraw|reassign|deliver|deny|reopen|check) use_rs=0 ;; esac; done\n\
-      [ \"$use_rs\" = \"1\" ] && exec \"{of_rs}\" cli \"$@\" ;;\n\
-    who)\n\
-      use_rs=1; s=0; skip=0\n\
-      for a in \"$@\"; do if [ \"$s\" = \"0\" ]; then s=1; continue; fi; if [ \"$skip\" = \"1\" ]; then skip=0; continue; fi; case \"$a\" in --org) skip=1 ;; --org=*|--json) ;; -*) use_rs=0 ;; esac; done\n\
-      [ \"$use_rs\" = \"1\" ] && exec \"{of_rs}\" cli \"$@\" ;;\n\
-    send)\n\
-      use_rs=1; for a in \"$@\"; do case \"$a\" in -h|--help|--grant|--file|--dry-run) use_rs=0 ;; esac; done\n\
-      [ \"$use_rs\" = \"1\" ] && exec \"{of_rs}\" cli \"$@\" ;;\n\
-    inbox)\n\
-      use_rs=0; for a in \"$@\"; do [ \"$a\" = \"--mine\" ] && use_rs=1; done\n\
-      for a in \"$@\"; do case \"$a\" in -h|--help|--taken|--all|--json) use_rs=0 ;; esac; done\n\
-      [ \"$use_rs\" = \"1\" ] && exec \"{of_rs}\" cli \"$@\" ;;\n\
-    ask)\n\
-      use_rs=1; s=0\n\
-      for a in \"$@\"; do if [ \"$s\" = \"0\" ]; then s=1; continue; fi; case \"$a\" in --options|--options=*|--to|--to=*|--from|--from=*|--blocking|--tags|--tags=*|--due|--due=*|--org|--org=*) ;; -*) use_rs=0 ;; esac; done\n\
-      [ \"$use_rs\" = \"1\" ] && exec \"{of_rs}\" cli \"$@\" ;;\n\
-  esac\n\
-fi\n\
-{fallback_line}\n"
-    );
-    files.insert(of_wrapper_path.clone(), (of_shim, 0o755));
-    let hook_wrapper_path = bin_dir.join("of-hook");
-    let hook_bak_path = bin_dir.join("of-hook.pre-v2-bak");
-    let hook_legacy_line = if let Some(p) = opts.legacy_dispatch.as_deref() {
-        format!("exec \"/usr/bin/python3\" \"{}\" \"of-hook\" \"$@\"", p.display())
-    } else if let Some(p) = opts.legacy_of_bin.as_deref() {
-        if p == of_wrapper_path || p == hook_wrapper_path {
-            format!("exec \"{of_rs}\" hook-fast \"$@\"")
-        } else {
-            format!("exec \"{}\" hook \"$@\"", p.display())
-        }
-    } else {
-        format!(
-            "if [ -x \"{bak}\" ]; then exec \"{bak}\" \"$@\"; else exec \"{of_rs}\" hook-fast \"$@\"; fi",
-            bak = hook_bak_path.display()
-        )
-    };
-    let hook_shim = format!(
-        "#!/bin/sh\n# Native Rust fast-path hook shim (generated by `of-rs services install`).\n\
+        "#!/bin/sh\n# Native Rust CLI wrapper (generated by `of-rs services install`).\n\
 case \"$1\" in\n\
-  PreToolUse|before_tool) exec \"{of_rs}\" hook-fast \"$@\" ;;\n\
-  *) {hook_legacy_line} ;;\n\
+  status|asks|who|send|inbox|ask)\n\
+    exec \"{of_rs}\" cli \"$@\" ;;\n\
+  *)\n\
+    exec \"{of_rs}\" \"$@\" ;;\n\
 esac\n"
+    );
+    files.insert(of_wrapper_path, (of_shim, 0o755));
+    let hook_wrapper_path = bin_dir.join("of-hook");
+    let hook_shim = format!(
+        "#!/bin/sh\n# Native Rust hook shim (generated by `of-rs services install`).\n\
+exec \"{of_rs}\" hook-fast \"$@\"\n"
     );
     files.insert(hook_wrapper_path, (hook_shim, 0o755));
     files.insert(
@@ -399,13 +306,9 @@ mod tests {
             terminal_bin: Some("/usr/bin/term-mux".into()),
             views_dir: dir.join("packages/of-views"),
             of_rs_bin: dir.join(".local/bin/of-rs"),
-            legacy_dispatch: None,
-            legacy_step: None,
-            legacy_of_bin: None,
             home_dir: dir.clone(),
             include_coord: true,
             include_supervisor: true,
-            use_lua_asks: true,
             apply: true,
             reload: false,
         };
@@ -422,9 +325,14 @@ mod tests {
         assert!(dir.join(".local/bin/of-statusline").is_file());
 
         let of_shim = fs::read_to_string(dir.join(".local/bin/of")).unwrap();
-        assert!(of_shim.contains("--done-task"));
-        assert!(of_shim.contains("--reopen-task"));
-        assert!(of_shim.contains("--org=*|--json"));
+        assert!(of_shim.contains("status|asks|who|send|inbox|ask"));
+        assert!(of_shim.contains("cli \"$@\""));
+        assert!(!of_shim.contains("OF_USE_PYTHON"));
+        assert!(!of_shim.contains("python3"));
+
+        let hook_shim = fs::read_to_string(dir.join(".local/bin/of-hook")).unwrap();
+        assert!(hook_shim.contains("hook-fast \"$@\""));
+        assert!(!hook_shim.contains("python3"));
 
         let ly = fs::read_to_string(dir.join(".config/of/listen.yaml")).unwrap();
         let parsed: crate::listen::ListenConfig = serde_yaml::from_str(&ly).unwrap();

@@ -186,7 +186,7 @@ enum Cmd {
         #[arg(long, default_value = ".")]
         project: PathBuf,
     },
-    /// Native Rust Bench (`install`, `validate`, `check`, `call`) — zero Python required
+    /// Native Rust Bench (`add`, `install`, `validate`, `check`, `call`) — zero Python required
     Bench {
         #[command(subcommand)]
         sub: BenchCmd,
@@ -288,9 +288,6 @@ enum Cmd {
         #[command(subcommand)]
         sub: DoorCmd,
     },
-    /// Strangler-Fig fallback to the active implementation's `of` binary
-    #[command(external_subcommand)]
-    Legacy(Vec<String>),
 }
 
 #[derive(Subcommand)]
@@ -310,16 +307,11 @@ enum ServicesCmd {
         #[arg(long)]
         of_rs_bin: Option<PathBuf>,
         #[arg(long)]
-        legacy_dispatch: Option<PathBuf>,
-        #[arg(long)]
-        legacy_step: Option<PathBuf>,
-        #[arg(long)]
-        legacy_of_bin: Option<PathBuf>,
-        #[arg(long)]
         include_coord: bool,
         #[arg(long)]
         no_supervisor: bool,
-        #[arg(long)]
+        /// Pure-Lua views are always enabled in OF v2 (flag kept as hidden no-op)
+        #[arg(long, hide = true)]
         use_lua_asks: bool,
         #[arg(long)]
         apply: bool,
@@ -468,6 +460,37 @@ enum DoorCmd {
 
 #[derive(Subcommand)]
 enum BenchCmd {
+    /// Add or update a package in Benchfile, then run `bench install` and `bench check`
+    Add {
+        #[arg(long, default_value = ".")]
+        project: PathBuf,
+        /// Package name (with --git/--path), full git URL, or `<owner>/<pkg>[@<tag|rev>]` (with --host / OF_BENCH_GIT_HOST)
+        target: String,
+        /// Explicit package name override (defaults to `<target>` or last path segment of URL/shorthand)
+        #[arg(long)]
+        name: Option<String>,
+        /// Git repository URL (`https://...`, `ssh://...`, `git@...`, `file://...`)
+        #[arg(long)]
+        git: Option<String>,
+        /// Local filesystem path to the package directory
+        #[arg(long)]
+        path: Option<PathBuf>,
+        /// Git tag to pin (e.g. `v0.1.0`)
+        #[arg(long)]
+        tag: Option<String>,
+        /// Exact 40-hex Git commit SHA to pin
+        #[arg(long)]
+        rev: Option<String>,
+        /// Git branch name
+        #[arg(long)]
+        branch: Option<String>,
+        /// Optional subdirectory inside the Git repository
+        #[arg(long)]
+        subdir: Option<String>,
+        /// Base Git host URL for `<owner>/<pkg>[@<tag>]` shorthand (fallback: `OF_BENCH_GIT_HOST` or `source { git_host = "..." }`)
+        #[arg(long)]
+        host: Option<String>,
+    },
     /// Resolve transitive deps, verify semver/cycles/state machines, and write canonical JSON Benchfile.lock
     Install {
         #[arg(long, default_value = ".")]
@@ -827,6 +850,55 @@ async fn main() -> Result<()> {
             }
         }
         Cmd::Bench { sub } => match sub {
+            BenchCmd::Add {
+                project,
+                target,
+                name,
+                git,
+                path,
+                tag,
+                rev,
+                branch,
+                subdir,
+                host,
+            } => {
+                let (pkg_name, decl) = resolve_bench_add_spec(
+                    &project,
+                    &target,
+                    name,
+                    git,
+                    path,
+                    tag,
+                    rev,
+                    branch,
+                    subdir,
+                    host,
+                )?;
+                let prev_bf = of_bench::upsert_benchfile_package(&project, &pkg_name, &decl)?;
+                match of_bench::install_or_validate(&project, true).and_then(|order| {
+                    let drift = of_bench::check_lock(&project)?;
+                    if !drift.is_empty() {
+                        return Err(anyhow!(
+                            "post-install lock check detected {} drift item(s)",
+                            drift.len()
+                        ));
+                    }
+                    Ok(order)
+                }) {
+                    Ok(order) => {
+                        println!(
+                            "added {}; installed {} packages into Benchfile.lock: {} (check: ok)",
+                            pkg_name,
+                            order.len(),
+                            order.join(", ")
+                        );
+                    }
+                    Err(e) => {
+                        restore_benchfile(&project, prev_bf);
+                        return Err(e);
+                    }
+                }
+            }
             BenchCmd::Install { project } => {
                 let order = of_bench::install_or_validate(&project, true)?;
                 println!("installed {} packages into Benchfile.lock: {}", order.len(), order.join(", "));
@@ -929,12 +1001,9 @@ async fn main() -> Result<()> {
                 terminal_bin,
                 views_dir,
                 of_rs_bin,
-                legacy_dispatch,
-                legacy_step,
-                legacy_of_bin,
                 include_coord,
                 no_supervisor,
-                use_lua_asks,
+                use_lua_asks: _,
                 apply,
                 reload,
             } => {
@@ -951,13 +1020,9 @@ async fn main() -> Result<()> {
                     terminal_bin,
                     views_dir: canon_views,
                     of_rs_bin: exe,
-                    legacy_dispatch,
-                    legacy_step,
-                    legacy_of_bin,
                     home_dir,
                     include_coord,
                     include_supervisor: !no_supervisor,
-                    use_lua_asks,
                     apply,
                     reload,
                 })?;
@@ -1049,13 +1114,6 @@ async fn main() -> Result<()> {
             _extra: _,
         } => of_server::cli_ops::cmd_hook_fast(&event, project)?,
         Cmd::Door { sub } => run_door_cmd(sub).await?,
-        Cmd::Legacy(args) => {
-            let fallback = std::env::var("OF_FALLBACK_BIN").unwrap_or_else(|_| "of".into());
-            let status = Command::new(&fallback).args(&args).status()?;
-            if !status.success() {
-                std::process::exit(status.code().unwrap_or(1));
-            }
-        }
     }
     Ok(())
 }
@@ -1496,6 +1554,191 @@ fn find_denied_subcmd(argv: &[String], deny_rules: &[String]) -> Option<String> 
     None
 }
 
+fn looks_like_git_url(s: &str) -> bool {
+    s.starts_with("https://")
+        || s.starts_with("http://")
+        || s.starts_with("ssh://")
+        || s.starts_with("file://")
+        || s.starts_with("git://")
+        || s.starts_with("git@")
+}
+
+fn infer_pkg_name_from_url_or_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim_end_matches('/');
+    let tail = trimmed.rsplit(['/', ':']).next()?;
+    let stripped = tail.strip_suffix(".git").unwrap_or(tail);
+    if of_lua_core::valid_pkg_name(stripped) {
+        Some(stripped.to_string())
+    } else {
+        None
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_bench_add_spec(
+    project: &std::path::Path,
+    target: &str,
+    name_override: Option<String>,
+    git: Option<String>,
+    path: Option<PathBuf>,
+    mut tag: Option<String>,
+    mut rev: Option<String>,
+    branch: Option<String>,
+    subdir: Option<String>,
+    host: Option<String>,
+) -> Result<(String, of_bench::BenchPackageDecl)> {
+    if git.is_some() && path.is_some() {
+        return Err(anyhow!("bench add: cannot specify both --git and --path"));
+    }
+    if let Some(p) = path {
+        if tag.is_some() || rev.is_some() || branch.is_some() || subdir.is_some() {
+            return Err(anyhow!(
+                "bench add: --tag, --rev, --branch, and --subdir cannot be combined with --path"
+            ));
+        }
+        let pkg_name = name_override.unwrap_or_else(|| target.to_string());
+        if !of_lua_core::valid_pkg_name(&pkg_name) {
+            return Err(anyhow!("bench add: invalid package name {pkg_name:?}"));
+        }
+        return Ok((
+            pkg_name,
+            of_bench::BenchPackageDecl::Local {
+                path: p.display().to_string(),
+            },
+        ));
+    }
+    if let Some(url) = git {
+        of_bench::validate_git_url(&url)?;
+        let pkg_name = name_override.unwrap_or_else(|| target.to_string());
+        if !of_lua_core::valid_pkg_name(&pkg_name) {
+            return Err(anyhow!("bench add: invalid package name {pkg_name:?}"));
+        }
+        return Ok((
+            pkg_name,
+            of_bench::BenchPackageDecl::Git {
+                url,
+                tag,
+                rev,
+                branch,
+                subdir,
+            },
+        ));
+    }
+    if looks_like_git_url(target) {
+        of_bench::validate_git_url(target)?;
+        let pkg_name = match name_override {
+            Some(n) => {
+                if !of_lua_core::valid_pkg_name(&n) {
+                    return Err(anyhow!("bench add: invalid package name {n:?}"));
+                }
+                n
+            }
+            None => infer_pkg_name_from_url_or_path(target).ok_or_else(|| {
+                anyhow!("bench add: cannot infer valid package name from {target:?}; pass --name <pkg>")
+            })?,
+        };
+        return Ok((
+            pkg_name,
+            of_bench::BenchPackageDecl::Git {
+                url: target.to_string(),
+                tag,
+                rev,
+                branch,
+                subdir,
+            },
+        ));
+    }
+    if target.contains('/') {
+        let (repo_part, at_ref) = match target.split_once('@') {
+            Some((r, rf)) => {
+                if rf.is_empty() {
+                    return Err(anyhow!("bench add: empty ref after '@' in {target:?}"));
+                }
+                (r, Some(rf))
+            }
+            None => (target, None),
+        };
+        if repo_part.starts_with('-')
+            || repo_part.contains("..")
+            || repo_part.contains('\\')
+            || repo_part.chars().any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Err(anyhow!("bench add: invalid repository shorthand {target:?}"));
+        }
+        let segments: Vec<&str> = repo_part.split('/').collect();
+        if segments.len() < 2 || segments.iter().any(|s| s.is_empty()) {
+            return Err(anyhow!(
+                "bench add: expected <owner>/<pkg>[@<tag|rev>], got {target:?}"
+            ));
+        }
+        let pkg_name = match name_override {
+            Some(n) => {
+                if !of_lua_core::valid_pkg_name(&n) {
+                    return Err(anyhow!("bench add: invalid package name {n:?}"));
+                }
+                n
+            }
+            None => infer_pkg_name_from_url_or_path(repo_part).ok_or_else(|| {
+                anyhow!("bench add: cannot infer valid package name from {repo_part:?}; pass --name <pkg>")
+            })?,
+        };
+        let base_host = host
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                std::env::var("OF_BENCH_GIT_HOST")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .or_else(|| of_bench::read_benchfile_git_host(project))
+            .ok_or_else(|| {
+                anyhow!(
+                    "bench add: shorthand {target:?} requires --host <base-url>, OF_BENCH_GIT_HOST, or `source {{ git_host = \"...\" }}` in Benchfile (or pass explicit --git <url>)"
+                )
+            })?;
+        of_bench::validate_git_url(&base_host)?;
+        let clean_repo = repo_part.strip_suffix(".git").unwrap_or(repo_part);
+        let url = format!("{}/{}.git", base_host.trim_end_matches('/'), clean_repo);
+        if let Some(rf) = at_ref {
+            if tag.is_some() || rev.is_some() || branch.is_some() {
+                return Err(anyhow!(
+                    "bench add: cannot combine '@{rf}' shorthand with --tag, --rev, or --branch"
+                ));
+            }
+            if rf.len() == 40 && rf.bytes().all(|b| b.is_ascii_hexdigit()) {
+                rev = Some(rf.to_ascii_lowercase());
+            } else {
+                of_bench::validate_git_ref("tag", rf)?;
+                tag = Some(rf.to_string());
+            }
+        }
+        return Ok((
+            pkg_name,
+            of_bench::BenchPackageDecl::Git {
+                url,
+                tag,
+                rev,
+                branch,
+                subdir,
+            },
+        ));
+    }
+    Err(anyhow!(
+        "bench add: specify --git <url> or --path <dir> (or shorthand <owner>/<pkg>[@<tag>] with --host / OF_BENCH_GIT_HOST)"
+    ))
+}
+
+fn restore_benchfile(project: &std::path::Path, prev: Option<String>) {
+    let bf_path = project.join("Benchfile");
+    match prev {
+        Some(old) => {
+            let _ = std::fs::write(&bf_path, old);
+        }
+        None => {
+            let _ = std::fs::remove_file(&bf_path);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1580,5 +1823,116 @@ mod tests {
             }
             _ => panic!("expected HotCliCmd::Who"),
         }
+    }
+
+    #[test]
+    fn cli_parses_bench_add_git_path_and_shorthand() {
+        let p_git = Cli::try_parse_from([
+            "of-rs",
+            "bench",
+            "add",
+            "--project",
+            "/tmp/org",
+            "demo-pkg",
+            "--git",
+            "https://example.org/acme/demo-pkg.git",
+            "--tag",
+            "v0.1.0",
+            "--subdir",
+            "pkgs/demo",
+        ])
+        .unwrap();
+        match p_git.cmd {
+            Cmd::Bench {
+                sub:
+                    BenchCmd::Add {
+                        project,
+                        target,
+                        git,
+                        tag,
+                        subdir,
+                        ..
+                    },
+            } => {
+                assert_eq!(project, PathBuf::from("/tmp/org"));
+                assert_eq!(target, "demo-pkg");
+                assert_eq!(git.as_deref(), Some("https://example.org/acme/demo-pkg.git"));
+                assert_eq!(tag.as_deref(), Some("v0.1.0"));
+                assert_eq!(subdir.as_deref(), Some("pkgs/demo"));
+            }
+            _ => panic!("expected BenchCmd::Add"),
+        }
+
+        let (name, decl) = resolve_bench_add_spec(
+            std::path::Path::new("."),
+            "acme/demo-pkg@v0.2.0",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("https://git.example.org".into()),
+        )
+        .unwrap();
+        assert_eq!(name, "demo-pkg");
+        match decl {
+            of_bench::BenchPackageDecl::Git { url, tag, rev, .. } => {
+                assert_eq!(url, "https://git.example.org/acme/demo-pkg.git");
+                assert_eq!(tag.as_deref(), Some("v0.2.0"));
+                assert_eq!(rev, None);
+            }
+            _ => panic!("expected Git decl"),
+        }
+
+        // Full URL shorthand derives package name cleanly
+        let (name_url, decl_url) = resolve_bench_add_spec(
+            std::path::Path::new("."),
+            "https://example.org/acme/demo-pkg.git",
+            None,
+            None,
+            None,
+            Some("v0.1.0".into()),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(name_url, "demo-pkg");
+        assert!(matches!(decl_url, of_bench::BenchPackageDecl::Git { .. }));
+
+        // Option injection rejected in bench add
+        assert!(resolve_bench_add_spec(
+            std::path::Path::new("."),
+            "demo-pkg",
+            None,
+            Some("--upload-pack=id".into()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .is_err());
+
+        // Local path mode
+        let (name_p, decl_p) = resolve_bench_add_spec(
+            std::path::Path::new("."),
+            "local-pkg",
+            None,
+            None,
+            Some(PathBuf::from("../pkgs/local-pkg")),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(name_p, "local-pkg");
+        assert!(matches!(decl_p, of_bench::BenchPackageDecl::Local { .. }));
     }
 }

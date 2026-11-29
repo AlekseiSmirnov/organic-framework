@@ -161,7 +161,10 @@ fi
 # Move existing directories aside (same-filesystem atomic rename), then move staged tree in.
 mkdir -p "$PREV" "$LINK_BACKUP"
 SWAPPED=1
-for d in bin packages docs; do
+for d in bin packages docs scripts; do
+  if [ "$d" = "scripts" ] && [ ! -d "${EXTRACTED}/${d}" ]; then
+    continue
+  fi
   if [ -e "${DEST}/${d}" ] || [ -L "${DEST}/${d}" ]; then
     mv "${DEST}/${d}" "${PREV}/${d}"
   fi
@@ -204,7 +207,7 @@ echo "install-v2: linked of-rs, of-hook-rs, of-server-rs into ${BIN_DIR}"
 echo "Next steps:"
 echo "  of-rs init --project ~/acme/org --org acme --packages-dir ${DEST}/packages --apply"
 if [ "$OS_TAG" = "linux" ]; then
-  echo "  of-rs services install --project ~/acme/org --org acme --views-dir ${DEST}/packages/of-views --include-coord --use-lua-asks --apply --reload"
+  echo "  of-rs services install --project ~/acme/org --org acme --views-dir ${DEST}/packages/of-views --include-coord --apply --reload"
 else
   echo "  of-rs up --project ~/acme/org --org acme --bind 127.0.0.1:7429"
 fi

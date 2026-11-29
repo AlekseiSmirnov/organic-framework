@@ -31,7 +31,7 @@ jobs:
           - target: linux-aarch64
             os: ubuntu-24.04-arm
           - target: darwin-aarch64
-            os: macos-14
+            os: macos-15
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
@@ -79,13 +79,14 @@ jobs:
         run: |
           set -euo pipefail
           STAGE="of-v2-${TAG}-${TARGET}"
-          mkdir -p "dist/${STAGE}/bin" "dist/${STAGE}/docs"
+          mkdir -p "dist/${STAGE}/bin" "dist/${STAGE}/docs" "dist/${STAGE}/scripts"
           cp of-host-rs/target/release/of-rs \
              of-host-rs/target/release/of-hook \
              of-host-rs/target/release/of-server \
              "dist/${STAGE}/bin/"
           cp -R packages "dist/${STAGE}/packages"
-          cp docs/migrate-v1-to-v2.md docs/doors.md "dist/${STAGE}/docs/"
+          cp docs/migrate-v1-to-v2.md docs/doors.md docs/packages.md "dist/${STAGE}/docs/"
+          cp scripts/migrate-v1-data.py "dist/${STAGE}/scripts/"
           tar -C dist -czf "dist/${STAGE}.tar.gz" "${STAGE}"
           if command -v sha256sum >/dev/null 2>&1; then
             (cd dist && sha256sum "${STAGE}.tar.gz" > "${STAGE}.sha256")

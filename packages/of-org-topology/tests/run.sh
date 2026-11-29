@@ -11,11 +11,11 @@ TMP="$(mktemp -d /tmp/of-org-topology-test.XXXXXX)"
 trap 'rm -rf "$TMP"' EXIT
 
 "$OF_RS" init --project "$TMP" --org acme-commerce --packages-dir "$PKG_DIR" --apply >/dev/null
-# Add optional companion package `of-org-topology` to Benchfile and re-lock
-if ! grep -q '"of-org-topology"' "$TMP/Benchfile"; then
-  printf '\nbench "of-org-topology"\n' >> "$TMP/Benchfile"
+# Ensure `of-org-topology` is locked (bundled in core `of-standard`; fallback adds explicit path)
+if ! grep -q '"of-org-topology"' "$TMP/Benchfile.lock"; then
+  printf '\npackage "of-org-topology" { path = "%s/of-org-topology" }\n' "$PKG_DIR" >> "$TMP/Benchfile"
+  "$OF_RS" bench install --project "$TMP" >/dev/null
 fi
-"$OF_RS" bench install --project "$TMP" >/dev/null
 "$OF_RS" bench check --project "$TMP" >/dev/null
 
 python3 - "$OF_RS" "$TMP" <<'PY'
