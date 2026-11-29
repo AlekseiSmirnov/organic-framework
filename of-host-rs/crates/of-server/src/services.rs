@@ -136,7 +136,7 @@ pub fn render_plan(opts: &ServicesInstallOpts) -> BTreeMap<PathBuf, (String, u32
     files.insert(cfg_dir.join("listen.yaml"), (listen_yaml, 0o600));
 
     let env_block = format!(
-        "Environment=OF_AUTOMATION=1\nEnvironment=SSH_AUTH_SOCK=\nEnvironment=PATH=/usr/bin:{}:/usr/local/bin:/bin\n",
+        "Environment=OF_AUTOMATION=1\nEnvironment=SSH_AUTH_SOCK=\nEnvironment=PATH={}:/usr/local/bin:/usr/bin:/bin\n",
         bin_dir.display()
     );
 

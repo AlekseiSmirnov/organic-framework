@@ -267,6 +267,7 @@ def render_codex_profile(
     for k, v in sorted((resolved.get("env") or {}).items()):
         if isinstance(v, str) and v:
             env_set[k] = expand_home(v) if (v == "~" or v.startswith("~/")) else v
+    env_set.setdefault("PATH", os.path.expanduser("~/.local/bin") + ":/usr/local/bin:/usr/bin:/bin")
     env_set["NO_PROXY"] = "127.0.0.1,localhost"
     env_set["no_proxy"] = "127.0.0.1,localhost"
 
